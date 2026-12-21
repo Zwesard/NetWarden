@@ -1,4 +1,4 @@
-// NetWarden 0.5 - сетевой сканер уязвимостей и аудит безопасности сети для Windows.
+// NetWarden 0.6 - сетевой сканер уязвимостей и аудит безопасности сети для Windows.
 // Один файл, C# 5, компилируется встроенным в Windows csc.exe. Сканируйте только свои системы или с разрешения владельца.
 using System;
 using System.Collections;
@@ -41,6 +41,8 @@ namespace NetWarden
         public string Id = "", Title = "", Severity = "info", Desc = "", Rec = "", Cve = "", Conf = "confirmed", Evidence = "", Attack = "", Source = "";
         public double Cvss;
         public int Port;
+        public double Epss = -1;  // вероятность эксплуатации по данным FIRST.org (0..1), -1 = не проверялось
+        public bool Kev;          // официально числится в каталоге CISA KEV (уже реально эксплуатируется)
     }
 
     class HostInfo
@@ -2029,6 +2031,8 @@ namespace NetWarden
                       .Append(f.Conf == "confirmed" ? "подтверждено" : "вероятно - по версии").Append(")</i>");
                     if (f.Desc != "") sb.Append("<p>").Append(E(f.Desc)).Append("</p>");
                     if (f.Cve != "") sb.Append("<p><b>CVE:</b> ").Append(E(f.Cve)).Append("</p>");
+                    if (f.Kev) sb.Append("<p><b style=\"color:#ff3d5a\">CISA KEV: уязвимость официально числится как активно эксплуатируемая</b></p>");
+                    if (f.Epss >= 0) sb.Append("<p><b>EPSS (вероятность эксплуатации):</b> ").Append((f.Epss * 100).ToString("0.0", CultureInfo.InvariantCulture)).Append("%</p>");
                     if (f.Attack != "") sb.Append("<p><b>Как может воспользоваться злоумышленник:</b> ").Append(E(f.Attack)).Append("</p>");
                     if (f.Rec != "") sb.Append("<p><b>Рекомендация:</b> ").Append(E(f.Rec)).Append("</p>");
                     if (f.Evidence != "") sb.Append("<p class=\"m\">Свидетельство: ").Append(E(f.Evidence)).Append("</p>");
@@ -2046,13 +2050,14 @@ namespace NetWarden
         public static string Csv(ScanResult r)
         {
             StringBuilder sb = new StringBuilder();
-            sb.Append("host;hostname;os;mac;port;severity;cvss;id;title;cve;confidence;recommendation;attack;source\r\n");
+            sb.Append("host;hostname;os;mac;port;severity;cvss;id;title;cve;kev;epss;confidence;recommendation;attack;source\r\n");
             foreach (KeyValuePair<HostInfo, Finding> kv in Pairs(r))
             {
                 Finding f = kv.Value;
                 sb.Append(Q(kv.Key.Ip)).Append(';').Append(Q(kv.Key.Name)).Append(';').Append(Q(kv.Key.Os)).Append(';').Append(Q(kv.Key.Mac)).Append(';').Append(f.Port).Append(';')
                   .Append(f.Severity).Append(';').Append(f.Cvss.ToString("0.0", CultureInfo.InvariantCulture)).Append(';')
                   .Append(Q(f.Id)).Append(';').Append(Q(f.Title)).Append(';').Append(Q(f.Cve)).Append(';')
+                  .Append(f.Kev ? "1" : "0").Append(';').Append(f.Epss >= 0 ? f.Epss.ToString("0.000", CultureInfo.InvariantCulture) : "").Append(';')
                   .Append(f.Conf).Append(';').Append(Q(f.Rec)).Append(';').Append(Q(f.Attack)).Append(';').Append(Q(f.Source)).Append("\r\n");
             }
             return sb.ToString();
@@ -2113,6 +2118,85 @@ namespace NetWarden
             return "";
         }
 
+        // CISA KEV: официальный каталог уязвимостей, которые реально эксплуатируются в атаках прямо
+        // сейчас - это не вероятность (как EPSS), а факт. Один запрос за весь список сразу.
+        static HashSet<string> FetchKev(List<string> errorDetails)
+        {
+            HashSet<string> set = new HashSet<string>();
+            try
+            {
+                string json;
+                using (WebClient wc = new WebClient())
+                {
+                    wc.Headers.Add("User-Agent", "NetWarden/0.6 (security scanner)");
+                    json = wc.DownloadString("https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json");
+                }
+                json = json.Trim();
+                if (json.Length > 0 && json[0] == '\uFEFF') json = json.Substring(1);
+                JavaScriptSerializer js = new JavaScriptSerializer();
+                js.MaxJsonLength = 50 * 1024 * 1024;
+                Dictionary<string, object> root = js.DeserializeObject(json) as Dictionary<string, object>;
+                object vulnsObj;
+                if (root != null && root.TryGetValue("vulnerabilities", out vulnsObj))
+                {
+                    object[] arr = (object[])vulnsObj;
+                    foreach (object o in arr)
+                    {
+                        Dictionary<string, object> d = o as Dictionary<string, object>;
+                        object id;
+                        if (d != null && d.TryGetValue("cveID", out id) && id != null)
+                            set.Add(Convert.ToString(id).Trim().ToUpper());
+                    }
+                }
+            }
+            catch (Exception ex) { if (errorDetails.Count < 5) errorDetails.Add("CISA KEV: " + ex.Message); }
+            return set;
+        }
+
+        // EPSS (FIRST.org): вероятность эксплуатации уязвимости (0..1) по статистической модели,
+        // в отличие от KEV - это прогноз, а не подтверждённый факт. Запрос сразу пачкой CVE.
+        static Dictionary<string, double> FetchEpss(List<string> cveIds, List<string> errorDetails)
+        {
+            Dictionary<string, double> result = new Dictionary<string, double>();
+            JavaScriptSerializer js = new JavaScriptSerializer();
+            for (int i = 0; i < cveIds.Count; i += 80)
+            {
+                List<string> chunk = cveIds.GetRange(i, Math.Min(80, cveIds.Count - i));
+                string url = "https://api.first.org/data/v1/epss?cve=" + Uri.EscapeDataString(string.Join(",", chunk.ToArray()));
+                try
+                {
+                    string json;
+                    using (WebClient wc = new WebClient())
+                    {
+                        wc.Headers.Add("User-Agent", "NetWarden/0.6 (security scanner)");
+                        json = wc.DownloadString(url);
+                    }
+                    json = json.Trim();
+                    if (json.Length > 0 && json[0] == '\uFEFF') json = json.Substring(1);
+                    Dictionary<string, object> root = js.DeserializeObject(json) as Dictionary<string, object>;
+                    object dataObj;
+                    if (root != null && root.TryGetValue("data", out dataObj))
+                    {
+                        object[] arr = (object[])dataObj;
+                        foreach (object o in arr)
+                        {
+                            Dictionary<string, object> d = o as Dictionary<string, object>;
+                            if (d == null) continue;
+                            object cveO, epssO;
+                            if (d.TryGetValue("cve", out cveO) && d.TryGetValue("epss", out epssO))
+                            {
+                                double val;
+                                if (double.TryParse(Convert.ToString(epssO), NumberStyles.Any, CultureInfo.InvariantCulture, out val))
+                                    result[Convert.ToString(cveO).Trim().ToUpper()] = val;
+                            }
+                        }
+                    }
+                }
+                catch (Exception ex) { if (errorDetails.Count < 5) errorDetails.Add("EPSS: " + ex.Message); }
+            }
+            return result;
+        }
+
         // Возвращает (summaryText, добавленоНаходок)
         public static string Run(List<HostInfo> hosts, out int added)
         {
@@ -2151,7 +2235,7 @@ namespace NetWarden
                 {
                     using (WebClient wc = new WebClient())
                     {
-                        wc.Headers.Add("User-Agent", "NetWarden/0.5 (security scanner)");
+                        wc.Headers.Add("User-Agent", "NetWarden/0.6 (security scanner)");
                         wc.Headers.Add("Accept", "application/json");
                         json = wc.DownloadString(url);
                     }
@@ -2265,6 +2349,50 @@ namespace NetWarden
                 if (i < limit - 1) Thread.Sleep(PauseMs);
             }
 
+            // ---- EPSS / CISA KEV: проверяем ВСЕ находки с CVE на этих хостах, не только те, что
+            // только что нашли через NVD - в том числе давно известные встроенные правила (например,
+            // уязвимости в vsftpd/Apache/nginx, у которых CVE уже был задан заранее). ----
+            HashSet<string> cveSet = new HashSet<string>();
+            foreach (HostInfo h in hosts)
+                foreach (Finding f in h.Findings)
+                    if (f.Cve != "")
+                        foreach (string c in f.Cve.Split(','))
+                        {
+                            string id = c.Trim().ToUpper();
+                            if (id.StartsWith("CVE-")) cveSet.Add(id);
+                        }
+            int kevCount = 0, epssCount = 0;
+            if (cveSet.Count > 0)
+            {
+                HashSet<string> kevSet = FetchKev(errorDetails);
+                Dictionary<string, double> epssMap = FetchEpss(new List<string>(cveSet), errorDetails);
+                foreach (HostInfo h in hosts)
+                    foreach (Finding f in h.Findings)
+                    {
+                        if (f.Cve == "") continue;
+                        foreach (string c in f.Cve.Split(','))
+                        {
+                            string id = c.Trim().ToUpper();
+                            if (!id.StartsWith("CVE-")) continue;
+                            double val;
+                            if (epssMap.TryGetValue(id, out val) && val > f.Epss) f.Epss = val;
+                            if (kevSet.Contains(id) && !f.Kev)
+                            {
+                                f.Kev = true;
+                                string origSev = f.Severity;
+                                f.Severity = "critical"; // KEV - подтверждённый факт эксплуатации, а не просто оценка CVSS
+                                f.Title = "[АКТИВНО ЭКСПЛУАТИРУЕТСЯ - CISA KEV] " + f.Title;
+                                f.Desc = "Эта уязвимость официально числится в каталоге CISA KEV (Known Exploited Vulnerabilities): " +
+                                         "она уже реально используется злоумышленниками в атаках, независимо от формальной оценки CVSS" +
+                                         (origSev != "critical" ? " (изначальная оценка по CVSS была: " + Sev.Ru(origSev) + ")" : "") +
+                                         ". " + f.Desc;
+                            }
+                        }
+                        if (f.Kev) kevCount++;
+                        if (f.Epss >= 0) epssCount++;
+                    }
+            }
+
             string nl = "\r\n";
             StringBuilder sb = new StringBuilder();
             sb.Append("Проверено продуктов/версий: " + limit + " из " + keys.Count +
@@ -2279,6 +2407,12 @@ namespace NetWarden
                 sb.Append(nl);
             }
             else sb.Append(nl);
+            if (cveSet.Count > 0)
+            {
+                sb.Append("Проверено по CISA KEV / EPSS: уязвимостей с CVE - " + cveSet.Count +
+                          ", из них официально эксплуатируются (CISA KEV) - " + kevCount +
+                          ", получена вероятность эксплуатации (EPSS) для " + epssCount + " из них." + nl + nl);
+            }
             sb.Append("Для российской базы БДУ ФСТЭК стабильного публичного API нет: вместо автоматической сверки для каждой находки добавлена ссылка " +
                       "на поиск по её названию на bdu.fstec.ru (см. кнопку \"Исправить\" / подробности находки).");
             return sb.ToString();
@@ -3565,7 +3699,7 @@ Linux: sudo systemctl disable --now telnet.socket   (или отключите �
 
         public MainForm()
         {
-            Text = "NetWarden 0.5 - аудит безопасности сети";
+            Text = "NetWarden 0.6 - аудит безопасности сети";
             ClientSize = new Size(1220, 820);
             StartPosition = FormStartPosition.CenterScreen;
             Font = new Font("Segoe UI", 9f);
@@ -3659,7 +3793,7 @@ Linux: sudo systemctl disable --now telnet.socket   (или отключите �
             lv = new ListView(); lv.Dock = DockStyle.Fill; lv.View = View.Details; lv.FullRowSelect = true; StyleListView(lv);
             lv.Columns.Add("Уровень", 100); lv.Columns.Add("CVSS", 50); lv.Columns.Add("Хост", 110);
             lv.Columns.Add("Порт", 55); lv.Columns.Add("Уязвимость", 420); lv.Columns.Add("CVE", 150);
-            lv.Columns.Add("Рекомендация", 600);
+            lv.Columns.Add("KEV", 55); lv.Columns.Add("EPSS", 60); lv.Columns.Add("Рекомендация", 600);
             lv.SelectedIndexChanged += OnListSelect;
             vulnDetails = new TextBox(); vulnDetails.Dock = DockStyle.Fill; vulnDetails.Multiline = true; vulnDetails.ReadOnly = true;
             vulnDetails.ScrollBars = ScrollBars.Vertical; vulnDetails.BorderStyle = BorderStyle.None; DarkField(vulnDetails);
@@ -3907,9 +4041,12 @@ Linux: sudo systemctl disable --now telnet.socket   (или отключите �
             foreach (KeyValuePair<HostInfo, Finding> kv in Report.Pairs(r))
             {
                 Finding f = kv.Value;
+                string epssStr = f.Epss >= 0 ? (f.Epss * 100).ToString("0") + "%" : "";
                 ListViewItem it = new ListViewItem(new string[] {
-                    Sev.Ru(f.Severity), f.Cvss.ToString("0.0", CultureInfo.InvariantCulture), kv.Key.Ip, f.Port.ToString(), f.Title, f.Cve, f.Rec });
+                    Sev.Ru(f.Severity), f.Cvss.ToString("0.0", CultureInfo.InvariantCulture), kv.Key.Ip, f.Port.ToString(), f.Title, f.Cve,
+                    f.Kev ? "ДА" : "", epssStr, f.Rec });
                 it.ForeColor = Sev.Col(f.Severity);
+                if (f.Kev) it.Font = new Font(lv.Font, FontStyle.Bold);
                 it.Tag = kv;
                 lv.Items.Add(it);
             }
@@ -3928,6 +4065,8 @@ Linux: sudo systemctl disable --now telnet.socket   (или отключите �
                    "Уровень: " + Sev.Ru(f.Severity) + " (CVSS " + f.Cvss.ToString("0.0", CultureInfo.InvariantCulture) + ")" + nl +
                    "Достоверность: " + (f.Conf == "confirmed" ? "подтверждено" : "вероятно (по версии сервиса)") + nl +
                    "CVE: " + (f.Cve == "" ? "-" : f.Cve) + (f.Cve != "" ? "  (" + Refs.Nvd(f.Cve.Split(',')[0].Trim()) + ")" : "") + nl +
+                   (f.Kev ? "CISA KEV: ДА - официально подтверждена активная эксплуатация в атаках" + nl : "") +
+                   (f.Epss >= 0 ? "EPSS (вероятность эксплуатации): " + (f.Epss * 100).ToString("0.0", CultureInfo.InvariantCulture) + "%" + nl : "") +
                    "Источник: " + (f.Source != "" ? f.Source : "Встроенная база NetWarden") + nl + nl +
                    (f.Desc != "" ? "Описание:" + nl + f.Desc + nl + nl : "") +
                    "КАК МОЖЕТ ВОСПОЛЬЗОВАТЬСЯ ЗЛОУМЫШЛЕННИК:" + nl + attack + nl + nl +
@@ -4150,7 +4289,10 @@ Linux: sudo systemctl disable --now telnet.socket   (или отключите �
                 return;
             }
             if (MessageBox.Show(this,
-                "Будет опрошена публичная база уязвимостей NVD (nvd.nist.gov) по продуктам и версиям, найденным при сканировании.\r\n" +
+                "Будет опрошена публичная база уязвимостей NVD (nvd.nist.gov) по продуктам и версиям, найденным при сканировании, " +
+                "а также CISA KEV (список реально эксплуатируемых уязвимостей) и EPSS (вероятность эксплуатации, FIRST.org) " +
+                "для всех найденных CVE - не только новых из NVD, но и уже известных по встроенным правилам.\r\n" +
+                "Находки, подтверждённые в CISA KEV, автоматически помечаются как критические независимо от исходной оценки CVSS.\r\n" +
                 "Требуется интернет-соединение; процесс может занять до 1-2 минут из-за пауз между запросами (ограничение NVD без ключа API).\r\n" +
                 "Для российской базы БДУ ФСТЭК стабильного публичного API нет - вместо этого к каждой находке добавляется ссылка для ручной проверки.\r\n\r\nПродолжить?",
                 "Обновление баз уязвимостей", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
