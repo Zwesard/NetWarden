@@ -1,4 +1,4 @@
-// NetWarden 0.6 - сетевой сканер уязвимостей и аудит безопасности сети для Windows.
+// NetWarden 0.7 - сетевой сканер уязвимостей и аудит безопасности сети для Windows.
 // Один файл, C# 5, компилируется встроенным в Windows csc.exe. Сканируйте только свои системы или с разрешения владельца.
 using System;
 using System.Collections;
@@ -824,6 +824,8 @@ namespace NetWarden
             M(d, "WEB-SQLI-SUSPECT", "При подтверждении SQL-инъекция позволяет обходить аутентификацию, читать и изменять любые данные в базе, а на некоторых СУБД (MySQL с правами FILE, MSSQL с xp_cmdshell) - читать файлы сервера или выполнять команды ОС.");
             M(d, "WEB-XSS-REFLECTED", "Злоумышленник отправляет жертве ссылку с вредоносным кодом в параметре; при переходе код выполняется в браузере жертвы от имени сайта - крадёт сессию, перенаправляет на фишинговую страницу или действует от имени жертвы (смена пароля, перевод средств).");
             M(d, "WEB-PATH-DISCLOSURE", "Раскрытые пути и трассировка стека показывают структуру сервера, используемые библиотеки и их версии - злоумышленник использует это для точного подбора эксплойтов и для построения дальнейших payload'ов для обхода пути.");
+            M(d, "EXP-ETCD-OPEN", "Злоумышленник читает ключи напрямую через HTTP API без пароля: пароли СУБД, токены доступа к облаку, сертификаты, конфигурацию кластера Kubernetes - всё, что туда положили приложения. Часто это самый быстрый способ получить полный контроль над всей инфраструктурой, а не только одним сервером.");
+            M(d, "EXP-KUBELET-OPEN", "Через незащищённый Kubelet API злоумышленник может получить сведения о запущенных на узле контейнерах, а на некоторых конфигурациях - управлять ими, то есть потенциально захватывает не только этот сервер, но и весь узел Kubernetes.");
             M(d, "SMB-V1-ENABLED", "Червь вроде WannaCry или эксплойт EternalBlue подключается к порту 445, использует ошибку именно в обработке пакетов SMBv1 и выполняет код с правами системы без какого-либо пароля - просто за счёт того, что компьютер отвечает на этом устаревшем протоколе. Заражение одного компьютера в локальной сети обычно быстро распространяется на остальные хосты с открытым SMBv1.");
             M(d, "SMB-OPEN-MODERN", "Прямой уязвимости здесь нет: современный SMB2/3 не содержит известных дистанционных эксплойтов уровня EternalBlue. Практический вектор атаки - подбор пароля учётной записи Windows или использование уже украденных где-то credentials, поэтому основная защита - сложные пароли и ограничение сети, а не закрытие порта.");
             M(d, "SMB-OPEN-UNKNOWN", "Пока версия протокола не подтверждена, нельзя исключить, что сервер всё же отвечает по SMBv1 на запросы в другом формате (нестандартная реализация). Рекомендуется проверить вручную, не полагаясь только на этот результат.");
@@ -871,6 +873,8 @@ namespace NetWarden
                     if (p.Service == "http" || p.Service == "https") { Web(h, p, timeout); Heuristics(h, p, timeout); }
                     if (p.Service == "ftp") Ftp(h, p, timeout);
                     if (p.Port == 445 && p.Proto == "tcp") Smb(h, p, timeout);
+                    if (p.Port == 2379 && p.Proto == "tcp") Etcd(h, p, timeout);
+                    if (p.Port == 10250 && p.Proto == "tcp") Kubelet(h, p, timeout);
                 }
                 catch (Exception) { }
             }
@@ -1206,6 +1210,55 @@ namespace NetWarden
             try { while (off < count) { int n = ns.Read(buf, off, count - off); if (n <= 0) break; off += n; } }
             catch (Exception) { }
             return off;
+        }
+
+        // ---- etcd: подтверждаем, что это именно etcd (/version), и фиксируем сам факт отсутствия
+        // аутентификации на чтение ключей. Содержимое ключей НЕ разбирается и не выводится -
+        // находка сообщает только "доступ без аутентификации обнаружен", без извлечения данных. ----
+        static void Etcd(HostInfo h, PortInfo p, int timeout)
+        {
+            timeout = Math.Max(timeout, 3000);
+            int st; Dictionary<string, string> hd; string body;
+            bool isEtcd = false;
+            try
+            {
+                if (HttpGet(h.Ip, p.Port, "/version", false, timeout, out st, out hd, out body) && st == 200 &&
+                    (body.IndexOf("etcdserver", StringComparison.OrdinalIgnoreCase) >= 0 || body.IndexOf("etcdcluster", StringComparison.OrdinalIgnoreCase) >= 0))
+                    isEtcd = true;
+            }
+            catch (Exception) { }
+            if (!isEtcd) return;
+
+            try
+            {
+                // Только код ответа и общая форма (объект JSON) - без разбора и подсчёта ключей.
+                if (HttpGet(h.Ip, p.Port, "/v2/keys/?recursive=true", false, timeout, out st, out hd, out body) && st == 200 &&
+                    body.TrimStart().StartsWith("{"))
+                    Add(h, p.Port, "EXP-ETCD-OPEN", "etcd доступен без аутентификации", "critical", 9.1, "confirmed",
+                        "Хранилище etcd (используется Kubernetes и другими распределёнными системами для конфигурации и секретов) отвечает на запрос чтения ключей без какой-либо проверки подлинности. В etcd часто хранятся пароли, токены доступа и сертификаты.",
+                        "Включите аутентификацию по клиентским сертификатам (--client-cert-auth=true, --trusted-ca-file) или хотя бы пароли пользователей (etcdctl user add); ограничьте доступ к порту 2379 межсетевым экраном только доверенными узлами кластера.",
+                        "эндпоинт /v2/keys/ вернул 200 без проверки подлинности");
+            }
+            catch (Exception) { }
+        }
+
+        // ---- Kubelet API: проверяем именно то, что действительно опасно - анонимный доступ к /pods.
+        // Фиксируем только факт доступа (код 200, тело - JSON-объект), без разбора содержимого и
+        // без подсчёта подов. /healthz анонимно доступен штатно и не считается. ----
+        static void Kubelet(HostInfo h, PortInfo p, int timeout)
+        {
+            timeout = Math.Max(timeout, 3000);
+            int st; Dictionary<string, string> hd; string body;
+            try
+            {
+                if (!HttpGet(h.Ip, p.Port, "/pods", true, timeout, out st, out hd, out body)) return;
+                if (st != 200 || !body.TrimStart().StartsWith("{")) return; // 401/403 - это нормально и ожидаемо
+                Add(h, p.Port, "EXP-KUBELET-OPEN", "Kubelet API доступен анонимно (без аутентификации)", "critical", 9.8, "confirmed",
+                    "Анонимный доступ к Kubelet (порт 10250) означает отсутствие аутентификации для управляющего API узла Kubernetes. На многих конфигурациях это равносильно возможности управления узлом.",
+                    "Отключите анонимный доступ: kubelet --anonymous-auth=false, настройте --client-ca-file и авторизацию через webhook (--authorization-mode=Webhook) - так делает kubeadm по умолчанию. Если видите эту находку - значит, где-то anonymous-auth включён вручную.",
+                    "эндпоинт /pods вернул 200 без проверки подлинности");
+            }
+            catch (Exception) { }
         }
 
         static void Smb(HostInfo h, PortInfo p, int timeout)
@@ -1615,7 +1668,34 @@ namespace NetWarden
                 0x30, 0x0e, 0x30, 0x0c, 0x06, 0x08, 0x2b, 0x06, 0x01, 0x02, 0x01, 0x01, 0x01, 0x00, 0x05, 0x00 });
             A(l, 1900, "ssdp", Encoding.ASCII.GetBytes(
                 "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: ssdp:all\r\n\r\n"));
+
+            // mDNS: PTR-запрос _services._dns-sd._udp.local - информационный банер, как DNS/NTP.
+            List<byte> mdns = new List<byte>();
+            mdns.AddRange(new byte[] { 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 }); // ID=0, QDCOUNT=1
+            string[] labels = { "_services", "_dns-sd", "_udp", "local" };
+            foreach (string lbl in labels) { mdns.Add((byte)lbl.Length); mdns.AddRange(Encoding.ASCII.GetBytes(lbl)); }
+            mdns.Add(0x00);
+            mdns.AddRange(new byte[] { 0x00, 0x0c, 0x00, 0x01 }); // QTYPE=PTR(12), QCLASS=IN(1)
+            A(l, 5353, "mdns", mdns.ToArray());
+
+            // CoAP: GET /.well-known/core - информационный банер, как DNS/NTP.
+            // Заголовок: Ver=1,Type=CON,TKL=0 (0x40) + Code=0.01 GET (0x01) + MessageID (0x12,0x34)
+            // + Option Uri-Path delta=11,len=11 (0xBB)+".well-known" + Option Uri-Path delta=0,len=4 (0x04)+"core"
+            byte[] coap = Concat(new byte[] { 0x40, 0x01, 0x12, 0x34, 0xBB }, Encoding.ASCII.GetBytes(".well-known"),
+                                  new byte[] { 0x04 }, Encoding.ASCII.GetBytes("core"));
+            A(l, 5683, "coap", coap);
+
             return l;
+        }
+
+        static byte[] Concat(params byte[][] parts)
+        {
+            int total = 0;
+            foreach (byte[] p in parts) total += p.Length;
+            byte[] res = new byte[total];
+            int off = 0;
+            foreach (byte[] p in parts) { Array.Copy(p, 0, res, off, p.Length); off += p.Length; }
+            return res;
         }
 
         public static string Describe(string svc, byte[] r)
@@ -1640,6 +1720,43 @@ namespace NetWarden
                     foreach (string line in txt.Split(new string[] { "\r\n" }, StringSplitOptions.None))
                         if (line.ToUpper().StartsWith("SERVER:")) return "UPnP: " + line.Substring(7).Trim();
                     return "UPnP/SSDP отвечает";
+                }
+                if (svc == "mdns")
+                {
+                    // Best-effort: самая длинная печатаемая ASCII-подстрока, содержащая точку.
+                    string best = "", cur = "";
+                    for (int i = 0; i <= r.Length; i++)
+                    {
+                        if (i < r.Length && r[i] >= 32 && r[i] < 127) cur += (char)r[i];
+                        else
+                        {
+                            if (cur.Contains(".") && cur.Length > best.Length) best = cur;
+                            cur = "";
+                        }
+                    }
+                    return best != "" ? "mDNS: " + best : "mDNS отвечает (" + r.Length + " байт)";
+                }
+                if (svc == "coap")
+                {
+                    if (r.Length > 0 && (r[0] & 0xC0) == 0x40)
+                    {
+                        int codeClass = r.Length > 1 ? (r[1] >> 5) : 0;
+                        string payload = "";
+                        int marker = Array.IndexOf(r, (byte)0xFF);
+                        if (marker >= 0 && marker + 1 < r.Length)
+                        {
+                            int len = Math.Min(150, r.Length - marker - 1);
+                            StringBuilder sb = new StringBuilder();
+                            for (int i = 0; i < len; i++)
+                            {
+                                byte b = r[marker + 1 + i];
+                                sb.Append(b >= 32 && b < 127 ? (char)b : '.');
+                            }
+                            payload = sb.ToString();
+                        }
+                        return "CoAP-ответ (класс кода " + codeClass + ")" + (payload != "" ? ": " + payload : "");
+                    }
+                    return "ответ " + r.Length + " байт (не похож на валидный CoAP)";
                 }
             }
             catch (Exception) { }
@@ -2128,7 +2245,7 @@ namespace NetWarden
                 string json;
                 using (WebClient wc = new WebClient())
                 {
-                    wc.Headers.Add("User-Agent", "NetWarden/0.6 (security scanner)");
+                    wc.Headers.Add("User-Agent", "NetWarden/0.7 (security scanner)");
                     json = wc.DownloadString("https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json");
                 }
                 json = json.Trim();
@@ -2168,7 +2285,7 @@ namespace NetWarden
                     string json;
                     using (WebClient wc = new WebClient())
                     {
-                        wc.Headers.Add("User-Agent", "NetWarden/0.6 (security scanner)");
+                        wc.Headers.Add("User-Agent", "NetWarden/0.7 (security scanner)");
                         json = wc.DownloadString(url);
                     }
                     json = json.Trim();
@@ -2235,7 +2352,7 @@ namespace NetWarden
                 {
                     using (WebClient wc = new WebClient())
                     {
-                        wc.Headers.Add("User-Agent", "NetWarden/0.6 (security scanner)");
+                        wc.Headers.Add("User-Agent", "NetWarden/0.7 (security scanner)");
                         wc.Headers.Add("Accept", "application/json");
                         json = wc.DownloadString(url);
                     }
@@ -3699,7 +3816,7 @@ Linux: sudo systemctl disable --now telnet.socket   (или отключите �
 
         public MainForm()
         {
-            Text = "NetWarden 0.6 - аудит безопасности сети";
+            Text = "NetWarden 0.7 - аудит безопасности сети";
             ClientSize = new Size(1220, 820);
             StartPosition = FormStartPosition.CenterScreen;
             Font = new Font("Segoe UI", 9f);
