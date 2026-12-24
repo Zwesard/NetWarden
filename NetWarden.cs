@@ -1,4 +1,4 @@
-// NetWarden 0.8 - сетевой сканер уязвимостей и аудит безопасности сети для Windows.
+// NetWarden 0.9 - сетевой сканер уязвимостей и аудит безопасности сети для Windows.
 // Один файл, C# 5, компилируется встроенным в Windows csc.exe. Сканируйте только свои системы или с разрешения владельца.
 using System;
 using System.Collections;
@@ -714,6 +714,7 @@ namespace NetWarden
             M(d, "NTP-MONLIST", "Злоумышленник отправляет короткий запрос monlist с подменённым обратным адресом (адресом жертвы); сервер отвечает жертве существенно большим по объёму пакетом, в разы увеличивая исходный трафик атакующего, - это классическая DDoS-амплификация, в прошлом использовавшаяся против крупных сервисов.");
             M(d, "DNS-OPEN-RESOLVER", "Злоумышленник отправляет серверу короткий DNS-запрос с подменённым обратным адресом (адресом жертвы) на запись, дающую большой ответ (например, TXT или ANY); сервер отправляет жертве ответ, в десятки раз превышающий размер запроса, - классическая амплификация для DDoS.");
             M(d, "PG-TRUST-AUTH", "Злоумышленник подключается к базе данных напрямую, без пароля, и получает полный доступ на чтение и запись от имени указанного пользователя - то есть ко всем данным, к которым у этого пользователя есть права (нередко это вся база).");
+            M(d, "LDAP-ANON-BIND", "Злоумышленник перечисляет учётные записи, группы и структуру организации через анонимный LDAP-запрос - это классическая разведка перед атаками password spraying или kerberoasting, не требующая вообще никаких учётных данных.");
             M(d, "SMB-V1-ENABLED", "Червь вроде WannaCry или эксплойт EternalBlue подключается к порту 445, использует ошибку именно в обработке пакетов SMBv1 и выполняет код с правами системы без какого-либо пароля - просто за счёт того, что компьютер отвечает на этом устаревшем протоколе. Заражение одного компьютера в локальной сети обычно быстро распространяется на остальные хосты с открытым SMBv1.");
             M(d, "SMB-OPEN-MODERN", "Прямой уязвимости здесь нет: современный SMB2/3 не содержит известных дистанционных эксплойтов уровня EternalBlue. Практический вектор атаки - подбор пароля учётной записи Windows или использование уже украденных где-то credentials, поэтому основная защита - сложные пароли и ограничение сети, а не закрытие порта.");
             M(d, "SMB-OPEN-UNKNOWN", "Пока версия протокола не подтверждена, нельзя исключить, что сервер всё же отвечает по SMBv1 на запросы в другом формате (нестандартная реализация). Рекомендуется проверить вручную, не полагаясь только на этот результат.");
@@ -773,6 +774,7 @@ namespace NetWarden
                     if (p.Service == "vnc") Vnc(h, p, timeout);
                     if (p.Port == 1433 && p.Proto == "tcp") Mssql(h, p, timeout);
                     if (p.Port == 5432 && p.Proto == "tcp") Postgres(h, p, timeout);
+                    if (p.Port == 389 && p.Proto == "tcp") LdapAnonBind(h, p, timeout);
                 }
                 catch (Exception) { }
             }
@@ -1362,6 +1364,58 @@ namespace NetWarden
             finally { c.Close(); }
         }
 
+        // ---- LDAP: проверка анонимного bind (подключение с пустым именем и пустым паролем) -
+        // честный протокольный запрос, как делает любой LDAP-клиент; реальный пароль никуда не
+        // передаётся, т.к. используется пустая аутентификация. ----
+        static int BerLen(byte[] buf, ref int pos)
+        {
+            int b = buf[pos]; pos++;
+            if ((b & 0x80) == 0) return b;
+            int cnt = b & 0x7F;
+            int len = 0;
+            for (int i = 0; i < cnt; i++) { len = (len << 8) | buf[pos]; pos++; }
+            return len;
+        }
+
+        static void LdapAnonBind(HostInfo h, PortInfo p, int timeout)
+        {
+            timeout = Math.Max(timeout, 3000);
+            bool refused;
+            TcpClient c = NetUtil.Connect(h.Ip, p.Port, timeout, out refused);
+            if (c == null) return;
+            try
+            {
+                c.ReceiveTimeout = timeout; c.SendTimeout = timeout;
+                NetworkStream ns = c.GetStream();
+                // LDAPMessage { messageID=1, BindRequest { version=3, name="", simple auth="" } }
+                byte[] req = new byte[] { 0x30, 0x0C, 0x02, 0x01, 0x01, 0x60, 0x07, 0x02, 0x01, 0x03, 0x04, 0x00, 0x80, 0x00 };
+                ns.Write(req, 0, req.Length); ns.Flush();
+                byte[] buf = new byte[512];
+                int n = 0;
+                try { n = ns.Read(buf, 0, buf.Length); } catch (Exception) { }
+                if (n < 9) return;
+                int pos = 0;
+                if (buf[pos] != 0x30) return; pos++;
+                BerLen(buf, ref pos);
+                if (pos >= n || buf[pos] != 0x02) return; pos++;
+                int midLen = BerLen(buf, ref pos); pos += midLen;
+                if (pos >= n || buf[pos] != 0x61) return; // не BindResponse - не разбираем
+                pos++;
+                BerLen(buf, ref pos);
+                if (pos >= n || buf[pos] != 0x02) return; pos++;
+                int rcLen = BerLen(buf, ref pos);
+                if (rcLen <= 0 || rcLen > 4 || pos + rcLen > n) return;
+                int resultCode = 0;
+                for (int i = 0; i < rcLen; i++) resultCode = (resultCode << 8) | buf[pos + i];
+                if (resultCode == 0)
+                    Add(h, p.Port, "LDAP-ANON-BIND", "LDAP разрешает анонимный bind (подключение без учётных данных)", "medium", 5.3, "confirmed",
+                        "Сервер LDAP принял подключение с пустым именем и пустым паролем (anonymous bind). В зависимости от настроенных прав доступа это может позволить читать структуру каталога, имена учётных записей и другие атрибуты без какой-либо аутентификации.",
+                        "В Active Directory проверьте атрибут dSHeuristics (7-й символ не должен быть '2') и права доступа для группы ANONYMOUS LOGON; в OpenLDAP уберите 'allow bind_anon' и ограничьте ACL для анонимных подключений.", "");
+            }
+            catch (Exception) { }
+            finally { c.Close(); }
+        }
+
         static void Smb(HostInfo h, PortInfo p, int timeout)
         {
             timeout = Math.Max(timeout, 3000);
@@ -1739,6 +1793,179 @@ namespace NetWarden
         }
     }
 
+    // ---- Честный DNS TXT-запрос (используется для SPF/DMARC) - обычный рекурсивный запрос
+    // к публичному резолверу, как делает любой почтовый сервер или команда 'dig'. Ничего активного
+    // к самому проверяемому домену/почтовым серверам не отправляется. ----
+    static class DnsTxt
+    {
+        public static List<string> Query(string domain, int timeoutMs)
+        {
+            List<string> result = new List<string>();
+            try
+            {
+                List<byte> q = new List<byte>();
+                int id = new Random().Next(0, 65536);
+                q.Add((byte)(id >> 8)); q.Add((byte)(id & 0xFF));
+                q.AddRange(new byte[] { 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 }); // RD=1, QDCOUNT=1
+                foreach (string label in domain.Split('.'))
+                {
+                    if (label.Length == 0) continue;
+                    byte[] lb = Encoding.ASCII.GetBytes(label);
+                    q.Add((byte)lb.Length); q.AddRange(lb);
+                }
+                q.Add(0x00);
+                q.AddRange(new byte[] { 0x00, 0x10, 0x00, 0x01 }); // QTYPE=TXT(16), QCLASS=IN(1)
+
+                byte[] resp = Udp.Send("1.1.1.1", 53, q.ToArray(), timeoutMs);
+                if (resp == null || resp.Length < 12) return result;
+                int qdcount = (resp[4] << 8) | resp[5];
+                int ancount = (resp[6] << 8) | resp[7];
+                int pos = 12;
+                for (int i = 0; i < qdcount; i++) { pos = SkipName(resp, pos); pos += 4; }
+                for (int i = 0; i < ancount && pos < resp.Length; i++)
+                {
+                    pos = SkipName(resp, pos);
+                    if (pos + 10 > resp.Length) break;
+                    int type = (resp[pos] << 8) | resp[pos + 1];
+                    int rdlen = (resp[pos + 8] << 8) | resp[pos + 9];
+                    int rdataStart = pos + 10;
+                    if (type == 16 && rdataStart + rdlen <= resp.Length) // TXT
+                    {
+                        int rp = rdataStart;
+                        StringBuilder sb = new StringBuilder();
+                        while (rp < rdataStart + rdlen)
+                        {
+                            int slen = resp[rp]; rp++;
+                            if (rp + slen > resp.Length) break;
+                            sb.Append(Encoding.ASCII.GetString(resp, rp, slen));
+                            rp += slen;
+                        }
+                        result.Add(sb.ToString());
+                    }
+                    pos = rdataStart + rdlen;
+                }
+            }
+            catch (Exception) { }
+            return result;
+        }
+
+        static int SkipName(byte[] buf, int pos)
+        {
+            while (pos < buf.Length)
+            {
+                int len = buf[pos];
+                if (len == 0) { pos++; break; }
+                if ((len & 0xC0) == 0xC0) { pos += 2; break; } // указатель сжатия - всегда ровно 2 байта
+                pos += 1 + len;
+            }
+            return pos;
+        }
+    }
+
+    // ---- Внешний периметр: собственный внешний IP (для предупреждения о возможном пробросе портов,
+    // без активного сканирования чужих адресов) и проверка почтовых DNS-записей SPF/DMARC. ----
+    static class ExternalChecks
+    {
+        public static string GetExternalIp(int timeoutMs)
+        {
+            try
+            {
+                using (TimedWebClient wc = new TimedWebClient())
+                {
+                    wc.Timeout = timeoutMs;
+                    wc.Headers.Add("User-Agent", "NetWarden (security scanner)");
+                    string ip = wc.DownloadString("https://api.ipify.org").Trim();
+                    IPAddress parsed;
+                    if (IPAddress.TryParse(ip, out parsed)) return ip;
+                }
+            }
+            catch (Exception) { }
+            return "";
+        }
+
+        static readonly Dictionary<int, string> RiskyIfExposed = new Dictionary<int, string>
+        {
+            {3389,"RDP"}, {445,"SMB"}, {22,"SSH"}, {23,"Telnet"}, {21,"FTP"}, {5900,"VNC"},
+            {1433,"MSSQL"}, {5432,"PostgreSQL"}, {3306,"MySQL"}, {6379,"Redis"}, {27017,"MongoDB"},
+            {9200,"Elasticsearch"}, {2375,"Docker API"}, {2379,"etcd"}, {10250,"Kubelet"}, {11211,"Memcached"}
+        };
+
+        public static void WarnIfRisky(ScanResult r, string externalIp)
+        {
+            if (externalIp == "") return;
+            foreach (HostInfo h in r.Hosts)
+            {
+                HashSet<int> seen = new HashSet<int>();
+                foreach (PortInfo p in h.Ports)
+                {
+                    string svc;
+                    if (p.Proto == "tcp" && RiskyIfExposed.TryGetValue(p.Port, out svc) && seen.Add(p.Port))
+                    {
+                        Finding f = new Finding();
+                        f.Id = "EXT-EXPOSURE-RISK-" + p.Port;
+                        f.Title = svc + " (порт " + p.Port + ") найден в локальной сети - проверьте, не проброшен ли он наружу";
+                        f.Severity = "info"; f.Cvss = 0; f.Conf = "informational"; f.Port = p.Port;
+                        f.Desc = "Ваш внешний IP-адрес на момент сканирования: " + externalIp + ". Сама программа НЕ проверяла доступность этого порта снаружи - это означало бы активное сканирование вашего адреса из интернета. Но если на роутере настроен проброс порта (port forwarding/DMZ) на этот хост, служба может быть доступна всему интернету.";
+                        f.Rec = "Проверьте настройки роутера (обычно 192.168.1.1 или 192.168.0.1, раздел Port Forwarding/Virtual Server/DMZ) на предмет правил для порта " + p.Port + "; уберите их, если проброс не нужен явно. Для самостоятельной проверки снаружи можно использовать сторонний публичный сервис проверки открытых портов, указав внешний IP и порт " + p.Port + ".";
+                        f.Attack = "Если порт проброшен на роутере, любой в интернете обращается к этой службе напрямую так же, как если бы находился в вашей локальной сети - дальше применимы все находки, уже перечисленные для этого порта.";
+                        f.Source = "Проверка внешней экспозиции NetWarden";
+                        lock (h.Findings) { h.Findings.Add(f); }
+                    }
+                }
+            }
+        }
+
+        public static List<Finding> CheckEmailDns(string domain, int timeoutMs)
+        {
+            List<Finding> list = new List<Finding>();
+            if (string.IsNullOrWhiteSpace(domain)) return list;
+            domain = domain.Trim().TrimEnd('.');
+
+            List<string> spf = DnsTxt.Query(domain, timeoutMs);
+            bool hasSpf = false;
+            foreach (string t in spf) if (t.StartsWith("v=spf1", StringComparison.OrdinalIgnoreCase)) { hasSpf = true; break; }
+            if (!hasSpf)
+                list.Add(Mk("EMAIL-NO-SPF", "Нет SPF-записи для домена " + domain, "medium", 5.3,
+                    "Без SPF любой сервер в интернете может отправлять письма от имени вашего домена, а получатели не смогут отличить подделку по этому признаку - это облегчает фишинг с подменой отправителя (spoofing).",
+                    "Добавьте TXT-запись в DNS домена " + domain + " вида: v=spf1 include:_spf.ваш-почтовый-провайдер.com ~all (точный список разрешённых серверов зависит от используемого почтового сервиса)."));
+
+            List<string> dmarc = DnsTxt.Query("_dmarc." + domain, timeoutMs);
+            bool hasDmarc = false; string policy = "";
+            foreach (string t in dmarc)
+                if (t.StartsWith("v=DMARC1", StringComparison.OrdinalIgnoreCase))
+                {
+                    hasDmarc = true;
+                    int idx = t.IndexOf("p=", StringComparison.OrdinalIgnoreCase);
+                    if (idx >= 0)
+                    {
+                        string rest = t.Substring(idx + 2);
+                        int semi = rest.IndexOf(';');
+                        policy = (semi >= 0 ? rest.Substring(0, semi) : rest).Trim().ToLower();
+                    }
+                    break;
+                }
+            if (!hasDmarc)
+                list.Add(Mk("EMAIL-NO-DMARC", "Нет DMARC-записи для домена " + domain, "medium", 5.3,
+                    "DMARC указывает почтовым серверам получателей, что делать с письмами, не прошедшими SPF/DKIM. Без DMARC такие письма (в том числе поддельные) чаще доставляются во входящие вместо папки спама.",
+                    "Добавьте TXT-запись _dmarc." + domain + " вида: v=DMARC1; p=quarantine; rua=mailto:dmarc-reports@" + domain + " (после анализа отчётов можно ужесточить политику до p=reject)."));
+            else if (policy == "none")
+                list.Add(Mk("EMAIL-DMARC-NONE", "DMARC-политика для " + domain + " установлена в 'none' (только мониторинг)", "low", 3.1,
+                    "Политика 'none' означает, что письма, не прошедшие проверку, всё равно доставляются - DMARC только собирает отчёты, но не блокирует подделку.",
+                    "После анализа накопленных DMARC-отчётов (rua) смените политику на p=quarantine, а затем на p=reject."));
+            return list;
+        }
+
+        static Finding Mk(string id, string title, string sev, double cvss, string desc, string rec)
+        {
+            Finding f = new Finding();
+            f.Id = id; f.Title = title; f.Severity = sev; f.Cvss = cvss; f.Conf = "confirmed";
+            f.Desc = desc; f.Rec = rec; f.Evidence = ""; f.Port = 0;
+            f.Attack = "Поддельные письма от имени домена компании используются для фишинга сотрудников и партнёров (BEC - Business Email Compromise) и выглядят полностью легитимно для большинства получателей.";
+            f.Source = "Проверка почтовой безопасности NetWarden (SPF/DMARC)";
+            return f;
+        }
+    }
+
     class UdpProbe { public int Port; public string Svc; public byte[] Data; }
 
     static class UdpProbes
@@ -1981,6 +2208,78 @@ namespace NetWarden
         }
     }
 
+    // ---- Проверки уровня сети целиком (не привязанные к одному хосту): обнаружение
+    // посторонних DHCP-серверов. Активная, но стандартная диагностическая техника (как у
+    // nmap broadcast-dhcp-discover) - широковещательный DHCPDISCOVER и сбор ответов. ----
+    static class NetworkChecks
+    {
+        public static List<string> RogueDhcp(int windowMs)
+        {
+            List<string> servers = new List<string>();
+            Socket s = null;
+            try
+            {
+                s = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+                s.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+                s.EnableBroadcast = true;
+                s.Bind(new IPEndPoint(IPAddress.Any, 68));
+                s.ReceiveTimeout = 1000;
+
+                byte[] mac = new byte[6]; new Random().NextBytes(mac); mac[0] = 0x02; // локально администрируемый, не настоящий вендор
+                int xid = new Random().Next();
+                List<byte> pkt = new List<byte>();
+                pkt.Add(0x01); pkt.Add(0x01); pkt.Add(0x06); pkt.Add(0x00); // op,htype,hlen,hops
+                pkt.Add((byte)(xid >> 24)); pkt.Add((byte)(xid >> 16)); pkt.Add((byte)(xid >> 8)); pkt.Add((byte)xid); // xid
+                pkt.Add(0x00); pkt.Add(0x00); // secs
+                pkt.Add(0x80); pkt.Add(0x00); // flags: broadcast
+                pkt.AddRange(new byte[4]); // ciaddr
+                pkt.AddRange(new byte[4]); // yiaddr
+                pkt.AddRange(new byte[4]); // siaddr
+                pkt.AddRange(new byte[4]); // giaddr
+                pkt.AddRange(mac); pkt.AddRange(new byte[10]); // chaddr (16 байт)
+                pkt.AddRange(new byte[64]);  // sname
+                pkt.AddRange(new byte[128]); // file
+                pkt.AddRange(new byte[] { 0x63, 0x82, 0x53, 0x63 }); // magic cookie
+                pkt.AddRange(new byte[] { 53, 1, 1 });              // option 53: DHCP Message Type = DISCOVER
+                pkt.AddRange(new byte[] { 55, 3, 1, 3, 6 });        // option 55: Parameter Request List
+                pkt.Add(255);                                        // End
+
+                s.SendTo(pkt.ToArray(), new IPEndPoint(IPAddress.Broadcast, 67));
+
+                DateTime until = DateTime.Now.AddMilliseconds(windowMs);
+                byte[] buf = new byte[1024];
+                while (DateTime.Now < until)
+                {
+                    try
+                    {
+                        EndPoint ep = new IPEndPoint(IPAddress.Any, 0);
+                        int n = s.ReceiveFrom(buf, ref ep);
+                        if (n < 240) continue;
+                        if (buf[0] != 0x02) continue; // не BOOTREPLY
+                        string server = ((IPEndPoint)ep).Address.ToString();
+                        // ищем option 54 (DHCP Server Identifier) - он точнее адреса отправителя при наличии relay
+                        int pos = 240; // сразу после magic cookie
+                        while (pos < n - 1)
+                        {
+                            int code = buf[pos];
+                            if (code == 255) break;
+                            if (code == 0) { pos++; continue; }
+                            int len = buf[pos + 1];
+                            if (code == 54 && len == 4 && pos + 6 <= n)
+                                server = buf[pos + 2] + "." + buf[pos + 3] + "." + buf[pos + 4] + "." + buf[pos + 5];
+                            pos += 2 + len;
+                        }
+                        if (!servers.Contains(server)) servers.Add(server);
+                    }
+                    catch (SocketException) { } // таймаут одного приёма - продолжаем ждать до конца окна
+                }
+            }
+            catch (Exception) { } // например, порт 68 уже занят системным DHCP-клиентом Windows - тихо пропускаем
+            finally { if (s != null) s.Close(); }
+            return servers;
+        }
+    }
+
     class Scanner
     {
         public string TargetsSpec = "", PortsSpec = "";
@@ -2169,6 +2468,34 @@ namespace NetWarden
 
                 alive.Sort(delegate(HostInfo a, HostInfo b) { return Targets_Key(a.Ip).CompareTo(Targets_Key(b.Ip)); });
                 Result.Hosts = alive;
+
+                if (!Cancel && ScanUdp)
+                {
+                    Stage = "Проверка DHCP-серверов в сегменте";
+                    try
+                    {
+                        List<string> dhcpServers = NetworkChecks.RogueDhcp(3000);
+                        if (dhcpServers.Count > 1)
+                        {
+                            string allServers = string.Join(", ", dhcpServers.ToArray());
+                            foreach (HostInfo h in alive)
+                                if (dhcpServers.Contains(h.Ip))
+                                {
+                                    Finding f = new Finding();
+                                    f.Id = "DHCP-MULTIPLE-SERVERS"; f.Title = "В сегменте сети отвечает более одного DHCP-сервера";
+                                    f.Severity = "medium"; f.Cvss = 5.3; f.Conf = "confirmed"; f.Port = 67;
+                                    f.Desc = "На широковещательный DHCPDISCOVER ответили несколько разных серверов: " + allServers + ". Один из них - ваш легитимный DHCP-сервер/роутер; если остальные не санкционированы - это может быть posторонний (rogue) DHCP-сервер, который выдаёт клиентам поддельный шлюз/DNS для перехвата трафика (MITM).";
+                                    f.Rec = "Убедитесь, что каждый из перечисленных адресов - ожидаемое устройство (ваш роутер/контроллер домена). Любой незнакомый адрес из списка нужно немедленно найти в сети физически и отключить; на управляемых коммутаторах включите DHCP Snooping, чтобы заблокировать неавторизованные DHCP-ответы на портах, где их быть не должно.";
+                                    f.Attack = "Поддельный DHCP-сервер выдаёт себя за шлюз или DNS-сервер - весь интернет-трафик жертвы проходит через узел злоумышленника, что позволяет перехватывать пароли, подменять страницы и внедрять вредоносный код в незашифрованный трафик.";
+                                    f.Source = "Проверка rogue DHCP NetWarden";
+                                    lock (h.Findings) { h.Findings.Add(f); }
+                                }
+                            Log.Enqueue("[!] Обнаружено несколько DHCP-серверов: " + allServers);
+                        }
+                    }
+                    catch (Exception) { }
+                }
+
                 Result.Finished = DateTime.Now;
                 Log.Enqueue(Cancel ? "Сканирование остановлено" : "Сканирование завершено");
             }
@@ -2345,7 +2672,7 @@ namespace NetWarden
                 string json;
                 using (WebClient wc = new WebClient())
                 {
-                    wc.Headers.Add("User-Agent", "NetWarden/0.8 (security scanner)");
+                    wc.Headers.Add("User-Agent", "NetWarden/0.9 (security scanner)");
                     json = wc.DownloadString("https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json");
                 }
                 json = json.Trim();
@@ -2385,7 +2712,7 @@ namespace NetWarden
                     string json;
                     using (WebClient wc = new WebClient())
                     {
-                        wc.Headers.Add("User-Agent", "NetWarden/0.8 (security scanner)");
+                        wc.Headers.Add("User-Agent", "NetWarden/0.9 (security scanner)");
                         json = wc.DownloadString(url);
                     }
                     json = json.Trim();
@@ -2452,7 +2779,7 @@ namespace NetWarden
                 {
                     using (WebClient wc = new WebClient())
                     {
-                        wc.Headers.Add("User-Agent", "NetWarden/0.8 (security scanner)");
+                        wc.Headers.Add("User-Agent", "NetWarden/0.9 (security scanner)");
                         wc.Headers.Add("Accept", "application/json");
                         json = wc.DownloadString(url);
                     }
@@ -3769,7 +4096,7 @@ Linux: sudo systemctl disable --now telnet.socket   (или отключите �
         RichTextBox details;
         ComboBox cbProfile;
         CheckBox chkSkip;
-        Button btnStart, btnStop, btnExport;
+        Button btnStart, btnStop, btnExport, btnCompare, btnEmail;
         TabControl tabs;
         TreeView tree;
         ListView lv;
@@ -3916,7 +4243,7 @@ Linux: sudo systemctl disable --now telnet.socket   (или отключите �
 
         public MainForm()
         {
-            Text = "NetWarden 0.8 - аудит безопасности сети";
+            Text = "NetWarden 0.9 - аудит безопасности сети";
             ClientSize = new Size(1220, 820);
             StartPosition = FormStartPosition.CenterScreen;
             Font = new Font("Segoe UI", 9f);
@@ -3983,7 +4310,10 @@ Linux: sudo systemctl disable --now telnet.socket   (или отключите �
                 "например за строгим файрволом. Минус: сканирование идёт по всем адресам диапазона и занимает намного больше времени.");
             btnUpdateDb = new NeoButton(); btnUpdateDb.Text = "ОБНОВИТЬ БАЗЫ CVE"; btnUpdateDb.Location = new Point(365, 37);
             btnUpdateDb.Size = new Size(180, 27); btnUpdateDb.Click += OnUpdateDb;
-            paramsCard.Controls.AddRange(new Control[] { l1, tbTargets, btnMyNet, cbProfile, tbCustomPorts, chkUdp, chkSkip, btnUpdateDb });
+            btnEmail = new NeoButton(); btnEmail.Text = "SPF / DMARC"; btnEmail.Location = new Point(553, 37);
+            btnEmail.Size = new Size(130, 27); btnEmail.Click += OnEmailCheck;
+            tip.SetToolTip(btnEmail, "Проверка почтовых DNS-записей (SPF/DMARC) произвольного домена на защиту от подмены отправителя. Обычные DNS-запросы, ничего активного к почтовым серверам домена не отправляется.");
+            paramsCard.Controls.AddRange(new Control[] { l1, tbTargets, btnMyNet, cbProfile, tbCustomPorts, chkUdp, chkSkip, btnUpdateDb, btnEmail });
 
             ImageList deviceIcons = BuildDeviceIcons();
 
@@ -4059,7 +4389,9 @@ Linux: sudo systemctl disable --now telnet.socket   (или отключите �
             status.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
             btnExport = new NeoButton(); btnExport.Text = "ЭКСПОРТ ОТЧЁТА"; btnExport.Location = new Point(1184 - 20 - 150, 8);
             btnExport.Size = new Size(150, 30); btnExport.Anchor = AnchorStyles.Top | AnchorStyles.Right; btnExport.Click += OnExport;
-            bottomCard.Controls.AddRange(new Control[] { pb, status, btnExport });
+            btnCompare = new NeoButton(); btnCompare.Text = "ИСТОРИЯ / СРАВНИТЬ"; btnCompare.Location = new Point(1184 - 20 - 150 - 10 - 170, 8);
+            btnCompare.Size = new Size(170, 30); btnCompare.Anchor = AnchorStyles.Top | AnchorStyles.Right; btnCompare.Click += OnCompare;
+            bottomCard.Controls.AddRange(new Control[] { pb, status, btnExport, btnCompare });
 
             root.Controls.Add(heroCard, 0, 1);
             root.Controls.Add(paramsCard, 0, 3);
@@ -4099,7 +4431,8 @@ Linux: sudo systemctl disable --now telnet.socket   (или отключите �
 
                 int bw = bottomCard.ClientSize.Width;
                 btnExport.Location = new Point(bw - 20 - btnExport.Width, 8);
-                status.Width = Math.Max(150, btnExport.Left - 10 - status.Left);
+                btnCompare.Location = new Point(btnExport.Left - 10 - btnCompare.Width, 8);
+                status.Width = Math.Max(150, btnCompare.Left - 10 - status.Left);
             };
             FormClosing += delegate { if (scanner != null) scanner.Cancel = true; };
         }
@@ -4190,6 +4523,13 @@ Linux: sudo systemctl disable --now telnet.socket   (или отключите �
                 return;
             }
             current = sc.Result;
+            try
+            {
+                string extIp = ExternalChecks.GetExternalIp(3000);
+                if (extIp != "") ExternalChecks.WarnIfRisky(current, extIp);
+            }
+            catch (Exception) { }
+            try { Store.Save(current); } catch (Exception) { } // сохраняем в историю сканирований для последующего сравнения
             RebuildViews(); // хосты во время скана добавлялись по мере готовности - теперь выстраиваем по IP-адресу
             FillList(current);
             int[] cnt = new int[Sev.Order.Length];
@@ -4486,6 +4826,117 @@ Linux: sudo systemctl disable --now telnet.socket   (или отключите �
             dlg.Controls.Add(tb);
             dlg.Controls.Add(bottom);
             dlg.Shown += delegate { tb.Select(0, 0); };
+            dlg.ShowDialog(this);
+            dlg.Dispose();
+        }
+
+        void OnCompare(object sender, EventArgs e)
+        {
+            List<string> ids = Store.Ids();
+            if (ids.Count < 2) { MessageBox.Show(this, "Для сравнения нужно минимум два сохранённых сканирования. Сохранённых сейчас: " + ids.Count + ".", "NetWarden"); return; }
+
+            Form dlg = new Form();
+            dlg.Text = "Сравнить два сканирования";
+            dlg.Size = new Size(420, 170);
+            dlg.StartPosition = FormStartPosition.CenterParent;
+            dlg.BackColor = Theme.BgDeep;
+            dlg.Font = Font;
+            dlg.FormBorderStyle = FormBorderStyle.FixedDialog;
+            dlg.MaximizeBox = false; dlg.MinimizeBox = false;
+
+            Label l1 = new Label(); l1.Text = "Более старое сканирование:"; l1.ForeColor = Theme.TextMain; l1.AutoSize = true; l1.Location = new Point(16, 16);
+            ComboBox cb1 = new ComboBox(); cb1.DropDownStyle = ComboBoxStyle.DropDownList; cb1.Location = new Point(16, 36); cb1.Width = 370;
+            cb1.Items.AddRange(ids.ToArray()); cb1.SelectedIndex = Math.Min(1, ids.Count - 1);
+
+            Label l2 = new Label(); l2.Text = "Более новое сканирование:"; l2.ForeColor = Theme.TextMain; l2.AutoSize = true; l2.Location = new Point(16, 66);
+            ComboBox cb2 = new ComboBox(); cb2.DropDownStyle = ComboBoxStyle.DropDownList; cb2.Location = new Point(16, 86); cb2.Width = 370;
+            cb2.Items.AddRange(ids.ToArray()); cb2.SelectedIndex = 0;
+
+            NeoButton bGo = new NeoButton(); bGo.Primary = true; bGo.Text = "СРАВНИТЬ"; bGo.Location = new Point(16, 118); bGo.Size = new Size(170, 30);
+            NeoButton bCancel = new NeoButton(); bCancel.Text = "ОТМЕНА"; bCancel.Location = new Point(216, 118); bCancel.Size = new Size(170, 30);
+            bCancel.Click += delegate { dlg.Close(); };
+            bGo.Click += delegate
+            {
+                string idA = cb1.SelectedItem as string, idB = cb2.SelectedItem as string;
+                if (idA == null || idB == null || idA == idB) { MessageBox.Show(dlg, "Выберите два разных сканирования.", "NetWarden"); return; }
+                try
+                {
+                    ScanResult a = Store.Load(idA), b = Store.Load(idB);
+                    string diffText = Store.Diff(a, b);
+                    dlg.Close();
+                    ShowDiff(idA, idB, diffText);
+                }
+                catch (Exception ex) { MessageBox.Show(dlg, "Не удалось сравнить: " + ex.Message, "Ошибка", MessageBoxButtons.OK, MessageBoxIcon.Error); }
+            };
+            dlg.Controls.AddRange(new Control[] { l1, cb1, l2, cb2, bGo, bCancel });
+            dlg.ShowDialog(this);
+            dlg.Dispose();
+        }
+
+        void ShowDiff(string idA, string idB, string text) { ShowTextDialog("Сравнение: " + idA + "  →  " + idB, text); }
+
+        void ShowTextDialog(string title, string text)
+        {
+            Form dlg = new Form();
+            dlg.Text = title;
+            dlg.Size = new Size(760, 600);
+            dlg.StartPosition = FormStartPosition.CenterParent;
+            dlg.BackColor = Theme.BgDeep;
+            dlg.Font = Font;
+            TextBox tb = new TextBox();
+            tb.Multiline = true; tb.ReadOnly = true; tb.ScrollBars = ScrollBars.Vertical;
+            tb.Dock = DockStyle.Fill; tb.BorderStyle = BorderStyle.None; tb.Font = new Font("Consolas", 10f);
+            tb.BackColor = Color.FromArgb(18, 24, 36); tb.ForeColor = Theme.TextMain;
+            tb.Text = text;
+            Panel bottom = new Panel();
+            bottom.Height = 46; bottom.Dock = DockStyle.Bottom; bottom.BackColor = Color.FromArgb(14, 19, 31);
+            NeoButton bClose = new NeoButton(); bClose.Primary = true; bClose.Text = "ЗАКРЫТЬ"; bClose.Dock = DockStyle.Right; bClose.Width = 110;
+            bClose.Click += delegate { dlg.Close(); };
+            NeoButton bCopy = new NeoButton(); bCopy.Text = "КОПИРОВАТЬ ВСЁ"; bCopy.Location = new Point(8, 8); bCopy.Size = new Size(150, 30);
+            bCopy.Click += delegate { try { Clipboard.SetText(text); } catch (Exception) { } };
+            bottom.Controls.Add(bClose);
+            bottom.Controls.Add(bCopy);
+            dlg.Controls.Add(tb);
+            dlg.Controls.Add(bottom);
+            dlg.Shown += delegate { tb.Select(0, 0); };
+            dlg.ShowDialog(this);
+            dlg.Dispose();
+        }
+
+        void OnEmailCheck(object sender, EventArgs e)
+        {
+            Form dlg = new Form();
+            dlg.Text = "Проверка SPF/DMARC";
+            dlg.Size = new Size(420, 150);
+            dlg.StartPosition = FormStartPosition.CenterParent;
+            dlg.BackColor = Theme.BgDeep; dlg.Font = Font;
+            dlg.FormBorderStyle = FormBorderStyle.FixedDialog; dlg.MaximizeBox = false; dlg.MinimizeBox = false;
+            Label l = new Label(); l.Text = "Домен (например, example.com):"; l.ForeColor = Theme.TextMain; l.AutoSize = true; l.Location = new Point(16, 16);
+            TextBox tb = new TextBox(); tb.Location = new Point(16, 36); tb.Width = 370;
+            NeoButton bGo = new NeoButton(); bGo.Primary = true; bGo.Text = "ПРОВЕРИТЬ"; bGo.Location = new Point(16, 68); bGo.Size = new Size(170, 30);
+            NeoButton bCancel = new NeoButton(); bCancel.Text = "ОТМЕНА"; bCancel.Location = new Point(216, 68); bCancel.Size = new Size(170, 30);
+            bCancel.Click += delegate { dlg.Close(); };
+            bGo.Click += delegate
+            {
+                string domain = tb.Text.Trim();
+                if (domain == "") { MessageBox.Show(dlg, "Введите домен.", "NetWarden"); return; }
+                List<Finding> res;
+                Cursor old = dlg.Cursor;
+                dlg.Cursor = Cursors.WaitCursor;
+                try { res = ExternalChecks.CheckEmailDns(domain, 4000); }
+                finally { dlg.Cursor = old; }
+                dlg.Close();
+                if (res.Count == 0)
+                {
+                    MessageBox.Show(this, "SPF и DMARC для домена " + domain + " настроены корректно (явных проблем не найдено).", "NetWarden");
+                    return;
+                }
+                StringBuilder sb = new StringBuilder();
+                foreach (Finding f in res)
+                    sb.AppendLine("[" + f.Severity.ToUpper() + "] " + f.Title + "\r\n    " + f.Desc + "\r\n    Рекомендация: " + f.Rec + "\r\n");
+                ShowTextDialog("SPF/DMARC: " + domain, sb.ToString());
+            };
+            dlg.Controls.AddRange(new Control[] { l, tb, bGo, bCancel });
             dlg.ShowDialog(this);
             dlg.Dispose();
         }
