@@ -1,4 +1,4 @@
-// NetWarden 0.7 - сетевой сканер уязвимостей и аудит безопасности сети для Windows.
+// NetWarden 0.8 - сетевой сканер уязвимостей и аудит безопасности сети для Windows.
 // Один файл, C# 5, компилируется встроенным в Windows csc.exe. Сканируйте только свои системы или с разрешения владельца.
 using System;
 using System.Collections;
@@ -195,8 +195,8 @@ namespace NetWarden
         public const int MaxTargets = 65536;
         public static readonly int[] Common = new int[] {
             20, 21, 22, 23, 25, 53, 80, 81, 88, 110, 111, 135, 139, 143, 389, 443, 445, 465, 587, 636, 993, 995,
-            1433, 1521, 2049, 2375, 3000, 3306, 3389, 5000, 5432, 5601, 5900, 5985, 5986, 6379, 7001, 8000, 8080,
-            8081, 8088, 8443, 8888, 9000, 9090, 9200, 9443, 11211, 27017 };
+            1433, 1521, 2049, 2375, 2379, 3000, 3306, 3389, 5000, 5432, 5601, 5672, 5900, 5985, 5986, 6379, 7001,
+            8000, 8080, 8081, 8088, 8443, 8888, 9000, 9090, 9092, 9200, 9443, 10250, 11211, 27017 };
 
         public static long ToUInt(string ip)
         {
@@ -398,8 +398,8 @@ namespace NetWarden
             {135,"msrpc"},{139,"netbios-ssn"},{143,"imap"},{389,"ldap"},{443,"https"},{445,"smb"},{465,"smtps"},
             {587,"smtp"},{636,"ldaps"},{993,"imaps"},{995,"pop3s"},{1433,"mssql"},{1521,"oracle"},{2049,"nfs"},
             {2375,"docker"},{3306,"mysql"},{3389,"rdp"},{5432,"postgresql"},{5900,"vnc"},{5985,"winrm"},
-            {5986,"winrm"},{6379,"redis"},{8080,"http"},{8443,"https"},{9200,"elasticsearch"},{11211,"memcached"},
-            {27017,"mongodb"}
+            {5986,"winrm"},{5672,"amqp"},{6379,"redis"},{8080,"http"},{8443,"https"},{9092,"kafka"},{9200,"elasticsearch"},
+            {11211,"memcached"},{27017,"mongodb"}
         };
 
         static readonly HashSet<int> TlsPorts = new HashSet<int> { 443, 465, 636, 993, 995, 5986, 8443, 9443 };
@@ -557,6 +557,8 @@ namespace NetWarden
             M(d, "EXP-DOCKER", "Доступ к Docker API по сети без аутентификации равносилен root-доступу к хосту: достаточно запустить контейнер с примонтированным корнем файловой системы хоста (-v /:/host), чтобы получить полный контроль над сервером.");
             M(d, "EXP-MEMCACHED", "Открытый Memcached используется для чтения кэшированных (иногда чувствительных) данных, а также как усилитель в DDoS-атаках: короткий запрос с подменённым обратным адресом жертвы вызывает ответ в тысячи раз большего размера.");
             M(d, "EXP-MYSQL", "Доступность порта СУБД из сети используется для подбора паролей учётных записей и для попыток эксплуатации известных уязвимостей конкретной версии сервера.");
+            M(d, "EXP-AMQP", "Доступный из сети брокер сообщений (RabbitMQ) часто использует учётную запись по умолчанию (guest), работающую только с localhost, но при неверной настройке сети - доступную и снаружи; также сам факт открытого порта увеличивает поверхность атаки и используется для разведки версии и эксплуатации известных уязвимостей.");
+            M(d, "EXP-KAFKA", "Доступный из сети Kafka без включённой аутентификации (SASL/SSL) позволяет любому клиенту читать и писать в любые топики - то есть читать все проходящие через брокер сообщения и публиковать поддельные.");
             return d;
         }
 
@@ -598,6 +600,10 @@ namespace NetWarden
               "Утечка данных и использование в DDoS-усилении.", "Ограничьте доступ.");
             A(l, "EXP-MYSQL", "СУБД MySQL доступна по сети", "low", 3.7, "", "service=mysql",
               "Доступность СУБД из сети увеличивает поверхность атаки.", "Ограничьте доступ только доверенными адресами.");
+            A(l, "EXP-AMQP", "Брокер сообщений AMQP (RabbitMQ) доступен по сети", "medium", 5.3, "", "service=amqp",
+              "Порт AMQP (обычно RabbitMQ) доступен из сети.", "Ограничьте доступ к порту 5672 списком доверенных адресов; включите TLS и смените учётные данные по умолчанию (guest/guest), если они ещё активны для внешних подключений.");
+            A(l, "EXP-KAFKA", "Брокер сообщений Kafka доступен по сети", "medium", 5.3, "", "service=kafka",
+              "Порт Kafka доступен из сети.", "Ограничьте доступ к порту 9092 списком доверенных адресов; включите SASL/SSL аутентификацию и шифрование трафика.");
             return l;
         }
 
@@ -668,131 +674,6 @@ namespace NetWarden
     // ===================== ПРОВЕРКА СЛАБЫХ ПАРОЛЕЙ (ограниченный встроенный словарь) =====================
     // Используется только при включённой галочке "Слабые пароли" и только для систем, на сканирование которых есть разрешение.
     // Полноценные протоколы SSH/RDP/большинства СУБД в этой сборке не реализованы (нет сторонних библиотек) - см. README.
-    static class Brute
-    {
-        static readonly string[,] Creds = new string[,] {
-            {"admin","admin"}, {"admin","password"}, {"admin","admin123"}, {"admin",""},
-            {"root","root"}, {"root","toor"}, {"root",""},
-            {"administrator","administrator"}, {"administrator","password"},
-            {"user","user"}, {"test","test"}, {"guest","guest"}, {"guest",""},
-            {"ftp","ftp"}, {"anonymous","anonymous"}
-        };
-
-        static void Add(HostInfo h, int port, string id, string title, string user, string pass)
-        {
-            string masked = pass.Length <= 2 ? new string('*', pass.Length) : pass.Substring(0, 1) + new string('*', pass.Length - 2) + pass.Substring(pass.Length - 1);
-            Finding f = new Finding();
-            f.Id = id; f.Title = title; f.Severity = "critical"; f.Cvss = 9.8; f.Conf = "confirmed";
-            f.Desc = "Подобрана пара логин/пароль из короткого встроенного словаря типовых значений. Злоумышленник, проводящий массовое сканирование интернета, находит такие сервисы за минуты той же техникой.";
-            f.Rec = "Немедленно смените пароль на длинный и уникальный, включите блокировку после неудачных попыток входа, по возможности отключите учётную запись или включите многофакторную аутентификацию.";
-            f.Attack = "Автоматические боты непрерывно сканируют весь интернет и перебирают именно такие типовые пары логин/пароль по всем найденным открытым сервисам; подбор занимает секунды и полностью скриптуется.";
-            f.Source = "Проверка слабых паролей NetWarden";
-            f.Port = port;
-            f.Evidence = "логин: " + user + "  пароль: " + masked;
-            lock (h.Findings) { h.Findings.Add(f); }
-        }
-
-        public static void Ftp(HostInfo h, PortInfo p, int timeout)
-        {
-            timeout = Math.Max(timeout, 2500);
-            for (int i = 0; i < Creds.GetLength(0); i++)
-            {
-                string user = Creds[i, 0], pass = Creds[i, 1];
-                if (user == "anonymous" || user == "ftp") continue; // это отдельная проверка EXP/FTP-ANON
-                bool refused;
-                TcpClient c = NetUtil.Connect(h.Ip, p.Port, timeout, out refused);
-                if (c == null) return;
-                try
-                {
-                    c.ReceiveTimeout = timeout; c.SendTimeout = timeout;
-                    NetworkStream ns = c.GetStream();
-                    StreamReader r = new StreamReader(ns, Encoding.ASCII);
-                    StreamWriter w = new StreamWriter(ns, Encoding.ASCII);
-                    w.NewLine = "\r\n"; w.AutoFlush = true;
-                    r.ReadLine();
-                    w.WriteLine("USER " + user);
-                    string resp = r.ReadLine();
-                    bool ok = resp != null && resp.StartsWith("230");
-                    if (resp != null && resp.StartsWith("331"))
-                    {
-                        w.WriteLine("PASS " + pass);
-                        resp = r.ReadLine();
-                        ok = resp != null && resp.StartsWith("230");
-                    }
-                    if (ok) { Add(h, p.Port, "WEAK-CREDS-FTP", "Слабый пароль FTP подобран по словарю", user, pass); return; }
-                }
-                catch (Exception) { }
-                finally { c.Close(); }
-            }
-        }
-
-        public static void HttpBasic(HostInfo h, PortInfo p, int timeout)
-        {
-            timeout = Math.Max(timeout, 2500);
-            int status; Dictionary<string, string> hd; string body;
-            bool need;
-            try { need = Web_HttpGetProbe(h.Ip, p.Port, "/", p.Tls, timeout, out status, out hd, out body) && status == 401 && hd.ContainsKey("www-authenticate") && hd["www-authenticate"].ToLower().Contains("basic"); }
-            catch (Exception) { return; }
-            if (!need) return;
-            for (int i = 0; i < Creds.GetLength(0); i++)
-            {
-                string user = Creds[i, 0], pass = Creds[i, 1];
-                string auth = Convert.ToBase64String(Encoding.UTF8.GetBytes(user + ":" + pass));
-                try
-                {
-                    if (Web_HttpGetAuth(h.Ip, p.Port, "/", p.Tls, timeout, auth, out status) && status != 401)
-                    { Add(h, p.Port, "WEAK-CREDS-HTTP", "Слабый пароль HTTP Basic Auth подобран по словарю", user, pass); return; }
-                }
-                catch (Exception) { }
-            }
-        }
-
-        static bool Web_HttpGetProbe(string ip, int port, string path, bool tls, int timeout,
-                                     out int status, out Dictionary<string, string> headers, out string body)
-        { return Web_Http(ip, port, path, tls, timeout, null, out status, out headers, out body); }
-
-        static bool Web_HttpGetAuth(string ip, int port, string path, bool tls, int timeout, string auth, out int status)
-        {
-            Dictionary<string, string> hd; string body;
-            return Web_Http(ip, port, path, tls, timeout, auth, out status, out hd, out body);
-        }
-
-        static bool Web_Http(string ip, int port, string path, bool tls, int timeout, string basicAuth,
-                             out int status, out Dictionary<string, string> headers, out string body)
-        {
-            status = 0; headers = new Dictionary<string, string>(); body = "";
-            bool refused;
-            TcpClient c = NetUtil.Connect(ip, port, timeout, out refused);
-            if (c == null) return false;
-            try
-            {
-                c.ReceiveTimeout = timeout; c.SendTimeout = timeout;
-                Stream s = NetUtil.Open(c, tls, ip);
-                string extra = basicAuth != null ? "Authorization: Basic " + basicAuth + "\r\n" : "";
-                byte[] req = Encoding.ASCII.GetBytes("GET " + path + " HTTP/1.1\r\nHost: " + ip + "\r\nUser-Agent: NetWarden\r\n" + extra + "Connection: close\r\n\r\n");
-                s.Write(req, 0, req.Length); s.Flush();
-                MemoryStream ms = new MemoryStream(); byte[] buf = new byte[4096];
-                try { while (ms.Length < 16384) { int n = s.Read(buf, 0, buf.Length); if (n <= 0) break; ms.Write(buf, 0, n); } }
-                catch (IOException) { }
-                string all = Encoding.GetEncoding(28591).GetString(ms.ToArray());
-                int idx = all.IndexOf("\r\n\r\n");
-                if (idx < 0) return false;
-                string head = all.Substring(0, idx);
-                body = all.Substring(idx + 4);
-                string[] lines = head.Split(new string[] { "\r\n" }, StringSplitOptions.None);
-                string[] st = lines[0].Split(' ');
-                if (st.Length < 2 || !int.TryParse(st[1], out status)) return false;
-                for (int i = 1; i < lines.Length; i++)
-                {
-                    int k = lines[i].IndexOf(':');
-                    if (k > 0) headers[lines[i].Substring(0, k).Trim().ToLower()] = lines[i].Substring(k + 1).Trim();
-                }
-                return true;
-            }
-            catch (Exception) { return false; }
-            finally { c.Close(); }
-        }
-    }
 
     static class Checks
     {
@@ -811,6 +692,7 @@ namespace NetWarden
             M(d, "WEB-NO-XCTO", "Без этого заголовка некоторые старые браузеры могут 'угадывать' тип содержимого файла и исполнить как скрипт файл, загруженный как изображение (MIME-sniffing), что используется для обхода фильтров загрузки файлов.");
             M(d, "WEB-NO-HSTS", "Без HSTS первое обращение пользователя к сайту может пройти по незащищённому HTTP, и атакующий в той же сети (кафе, аэропорт) перехватывает и подменяет это соединение (SSL stripping), прежде чем произойдёт переход на HTTPS.");
             M(d, "WEB-POWERED-BY", "Раскрытая версия технологии позволяет злоумышленнику сразу подобрать точный набор публичных эксплойтов под неё, минуя этап разведки (fingerprinting).");
+            M(d, "WEB-CSP-UNSAFE", "При наличии любой возможности внедрить HTML/JS на страницу (даже минимальной, которую без 'unsafe-inline' CSP бы заблокировала) злоумышленник выполняет произвольный код в браузере жертвы - CSP с 'unsafe-inline'/'unsafe-eval' не блокирует такую инъекцию, то есть вся защита сводится к формальности.");
             M(d, "WEB-DIRLIST", "Злоумышленник просматривает структуру каталогов сайта и находит файлы, не предназначенные для публичного доступа: резервные копии (.zip, .bak), файлы конфигурации, исходный код, временные файлы с паролями.");
             M(d, "WEB-COOKIE-HTTPONLY", "Если на сайте есть хотя бы одна XSS-уязвимость, вредоносный JavaScript сможет прочитать cookie сессии через document.cookie и отправить его злоумышленнику, который использует его для входа от имени жертвы (угон сессии).");
             M(d, "WEB-EXPOSED-.GIT-HEAD", "Злоумышленник полностью скачивает репозиторий Git (инструментами вроде git-dumper) и получает исходный код приложения, включая закомментированные пароли, ключи API и историю изменений - это резко упрощает поиск других уязвимостей.");
@@ -826,6 +708,12 @@ namespace NetWarden
             M(d, "WEB-PATH-DISCLOSURE", "Раскрытые пути и трассировка стека показывают структуру сервера, используемые библиотеки и их версии - злоумышленник использует это для точного подбора эксплойтов и для построения дальнейших payload'ов для обхода пути.");
             M(d, "EXP-ETCD-OPEN", "Злоумышленник читает ключи напрямую через HTTP API без пароля: пароли СУБД, токены доступа к облаку, сертификаты, конфигурацию кластера Kubernetes - всё, что туда положили приложения. Часто это самый быстрый способ получить полный контроль над всей инфраструктурой, а не только одним сервером.");
             M(d, "EXP-KUBELET-OPEN", "Через незащищённый Kubelet API злоумышленник может получить сведения о запущенных на узле контейнерах, а на некоторых конфигурациях - управлять ими, то есть потенциально захватывает не только этот сервер, но и весь узел Kubernetes.");
+            M(d, "EXP-DOCKER-OPEN", "Злоумышленник подключается к Docker API напрямую и запускает контейнер с примонтированным корнем файловой системы хоста (-v /:/host), получая полный контроль над сервером - без каких-либо учётных данных.");
+            M(d, "RDP-NO-NLA", "Без NLA злоумышленник может начать RDP-сессию и дойти до экрана входа (а иногда и до экрана блокировки предыдущей сессии) ещё до любой проверки подлинности, что раскрывает дополнительную информацию (имя пользователя, версию ОС) и увеличивает нагрузку на сервер при массовых автоматических подключениях.");
+            M(d, "VNC-NO-AUTH", "Злоумышленник подключается к VNC напрямую, без пароля, и получает полный доступ к рабочему столу - видит экран, управляет мышью и клавиатурой, может скачать файлы через буфер обмена.");
+            M(d, "NTP-MONLIST", "Злоумышленник отправляет короткий запрос monlist с подменённым обратным адресом (адресом жертвы); сервер отвечает жертве существенно большим по объёму пакетом, в разы увеличивая исходный трафик атакующего, - это классическая DDoS-амплификация, в прошлом использовавшаяся против крупных сервисов.");
+            M(d, "DNS-OPEN-RESOLVER", "Злоумышленник отправляет серверу короткий DNS-запрос с подменённым обратным адресом (адресом жертвы) на запись, дающую большой ответ (например, TXT или ANY); сервер отправляет жертве ответ, в десятки раз превышающий размер запроса, - классическая амплификация для DDoS.");
+            M(d, "PG-TRUST-AUTH", "Злоумышленник подключается к базе данных напрямую, без пароля, и получает полный доступ на чтение и запись от имени указанного пользователя - то есть ко всем данным, к которым у этого пользователя есть права (нередко это вся база).");
             M(d, "SMB-V1-ENABLED", "Червь вроде WannaCry или эксплойт EternalBlue подключается к порту 445, использует ошибку именно в обработке пакетов SMBv1 и выполняет код с правами системы без какого-либо пароля - просто за счёт того, что компьютер отвечает на этом устаревшем протоколе. Заражение одного компьютера в локальной сети обычно быстро распространяется на остальные хосты с открытым SMBv1.");
             M(d, "SMB-OPEN-MODERN", "Прямой уязвимости здесь нет: современный SMB2/3 не содержит известных дистанционных эксплойтов уровня EternalBlue. Практический вектор атаки - подбор пароля учётной записи Windows или использование уже украденных где-то credentials, поэтому основная защита - сложные пароли и ограничение сети, а не закрытие порта.");
             M(d, "SMB-OPEN-UNKNOWN", "Пока версия протокола не подтверждена, нельзя исключить, что сервер всё же отвечает по SMBv1 на запросы в другом формате (нестандартная реализация). Рекомендуется проверить вручную, не полагаясь только на этот результат.");
@@ -867,6 +755,11 @@ namespace NetWarden
                             Add(h, p.Port, "UPNP-SSDP", "Устройство отвечает по UPnP (SSDP)", "low", 3.1, "confirmed",
                                 "UPnP позволяет программам менять настройки сети, а устройство раскрывает сведения о себе.",
                                 "Отключите UPnP на маршрутизаторе и устройствах, если он не нужен; не открывайте UPnP во внешнюю сеть.", p.Banner);
+                        if (p.Service == "dns" && p.Banner.IndexOf("рекурсия доступна", StringComparison.OrdinalIgnoreCase) >= 0)
+                            Add(h, p.Port, "DNS-OPEN-RESOLVER", "DNS-сервер отвечает рекурсией на запросы из внешней сети (open resolver)", "medium", 5.3, "confirmed",
+                                "Сервер согласился выполнить рекурсивный запрос к стороннему (не локальному) домену. Такие серверы используются в атаках DNS-амплификации: короткий запрос с подменённым обратным адресом жертвы вызывает ответ в десятки раз большего размера, направленный на неё.",
+                                "Ограничьте рекурсию только доверенным клиентам (BIND: allow-recursion { trusted; }; Windows DNS: Server Properties - Advanced - Disable recursion, либо настройте список разрешённых клиентов). Публичные авторитативные серверы не должны выполнять рекурсию для посторонних.", "");
+                        if (p.Service == "ntp") NtpMonlist(h, p, timeout);
                         continue;
                     }
                     if (p.Tls) Tls(h, p, timeout);
@@ -875,24 +768,15 @@ namespace NetWarden
                     if (p.Port == 445 && p.Proto == "tcp") Smb(h, p, timeout);
                     if (p.Port == 2379 && p.Proto == "tcp") Etcd(h, p, timeout);
                     if (p.Port == 10250 && p.Proto == "tcp") Kubelet(h, p, timeout);
+                    if (p.Service == "docker") Docker(h, p, timeout);
+                    if (p.Port == 3389 && p.Proto == "tcp") Rdp(h, p, timeout);
+                    if (p.Service == "vnc") Vnc(h, p, timeout);
+                    if (p.Port == 1433 && p.Proto == "tcp") Mssql(h, p, timeout);
+                    if (p.Port == 5432 && p.Proto == "tcp") Postgres(h, p, timeout);
                 }
                 catch (Exception) { }
             }
-            if (bruteEnabled)
-                foreach (PortInfo p in h.Ports)
-                {
-                    try
-                    {
-                        if (p.Service == "ftp") Brute.Ftp(h, p, timeout);
-                        if (p.Service == "http" || p.Service == "https") Brute.HttpBasic(h, p, timeout);
-                    }
-                    catch (Exception) { }
-                }
         }
-
-        [ThreadStatic] static bool bruteEnabledTls; // не используется, зарезервировано
-        static bool bruteEnabled;
-        public static void Run(HostInfo h, int timeout, bool brute) { bruteEnabled = brute; Run(h, timeout); }
 
         // ---- TLS ----
         static bool TryProto(string ip, int port, SslProtocols proto, int timeout)
@@ -1104,6 +988,11 @@ namespace NetWarden
             if (hd.TryGetValue("x-powered-by", out v))
                 Add(h, p.Port, "WEB-POWERED-BY", "Раскрытие технологии через X-Powered-By", "info", 0, "confirmed",
                     "", "Уберите заголовок.", v);
+            if (hd.TryGetValue("content-security-policy", out v) &&
+                (v.Contains("unsafe-inline") || v.Contains("unsafe-eval")))
+                Add(h, p.Port, "WEB-CSP-UNSAFE", "Content-Security-Policy допускает 'unsafe-inline'/'unsafe-eval'", "low", 3.7, "confirmed",
+                    "Такая CSP формально присутствует, но разрешает выполнение встроенных и динамически генерируемых скриптов, что сводит на нет основную защиту CSP от межсайтового скриптинга (XSS).",
+                    "Уберите 'unsafe-inline' и 'unsafe-eval' из директив script-src/style-src; используйте nonce- или hash-based подход для встроенных скриптов, либо выносите их во внешние файлы.", v);
             if (body.Contains("<title>Index of /") || body.Contains("<h1>Index of /"))
                 Add(h, p.Port, "WEB-DIRLIST", "Включён листинг каталогов", "medium", 5.3, "confirmed",
                     "", "Отключите листинг каталогов. nginx: autoindex off; Apache: Options -Indexes; IIS: выключите Directory Browsing.", "");
@@ -1259,6 +1148,218 @@ namespace NetWarden
                     "эндпоинт /pods вернул 200 без проверки подлинности");
             }
             catch (Exception) { }
+        }
+
+        // ---- Docker API: честная проверка - GET /version без TLS/аутентификации. Без запуска
+        // или создания каких-либо контейнеров, только чтение версии демона. ----
+        static void Docker(HostInfo h, PortInfo p, int timeout)
+        {
+            timeout = Math.Max(timeout, 3000);
+            int st; Dictionary<string, string> hd; string body;
+            try
+            {
+                if (HttpGet(h.Ip, p.Port, "/version", false, timeout, out st, out hd, out body) && st == 200 &&
+                    body.IndexOf("ApiVersion", StringComparison.OrdinalIgnoreCase) >= 0)
+                    Add(h, p.Port, "EXP-DOCKER-OPEN", "Docker API доступен без аутентификации (подтверждено по протоколу)", "critical", 9.8, "confirmed",
+                        "Демон Docker отвечает на запрос версии без TLS и без какой-либо проверки подлинности. Любой в сети может использовать этот API для запуска контейнеров с произвольными правами, что равносильно root-доступу к хосту.",
+                        "Уберите прослушивание tcp://0.0.0.0:2375 в настройках dockerd либо включите --tlsverify с клиентскими сертификатами; закройте порт 2375 на межсетевом экране.",
+                        "эндпоинт /version вернул 200 без проверки подлинности");
+            }
+            catch (Exception) { }
+        }
+
+        // ---- RDP: проверка, требует ли сервер Network Level Authentication (NLA/CredSSP), ещё до
+        // отправки каких-либо учётных данных. Честный протокольный хендшейк (RDP Negotiation Request/
+        // Response), как это делают стандартные сканеры (например, nmap rdp-enum-encryption). ----
+        static void Rdp(HostInfo h, PortInfo p, int timeout)
+        {
+            timeout = Math.Max(timeout, 3000);
+            bool refused;
+            TcpClient c = NetUtil.Connect(h.Ip, p.Port, timeout, out refused);
+            if (c == null) return;
+            try
+            {
+                c.ReceiveTimeout = timeout; c.SendTimeout = timeout;
+                NetworkStream ns = c.GetStream();
+                byte[] req = new byte[] {
+                    0x03, 0x00, 0x00, 0x13,                         // TPKT: версия 3, длина 19
+                    0x0e,                                           // X.224 length indicator
+                    0xe0, 0x00, 0x00, 0x00, 0x00, 0x00,              // X.224 Connection Request
+                    0x01, 0x00, 0x08, 0x00,                         // RDP Negotiation Request: тип 1, флаги 0, длина 8
+                    0x03, 0x00, 0x00, 0x00                          // requestedProtocols = SSL(1) | HYBRID/NLA(2) = 3
+                };
+                ns.Write(req, 0, req.Length); ns.Flush();
+                byte[] buf = new byte[64];
+                int n = ReadExact(ns, buf, 19);
+                if (n >= 19 && buf[0] == 0x03 && buf[5] == 0xd0)
+                {
+                    // Ищем RDP Negotiation Response (тип 0x02) в последних 8 байтах пакета.
+                    if (buf[11] == 0x02)
+                    {
+                        int selected = buf[15] | (buf[16] << 8) | (buf[17] << 16) | (buf[18] << 24);
+                        if ((selected & 0x02) == 0) // бит HYBRID (NLA) не выставлен
+                            Add(h, p.Port, "RDP-NO-NLA", "RDP не требует Network Level Authentication (NLA)", "medium", 5.9, "confirmed",
+                                "Сервер согласился на подключение без обязательной проверки подлинности на сетевом уровне (NLA/CredSSP) до отображения экрана входа. Без NLA сервер тратит ресурсы на рендеринг экрана входа ещё до аутентификации, что упрощает некоторые атаки (включая часть DoS-сценариев и устаревшие уязвимости уровня протокола).",
+                                "Включите NLA: Свойства системы - Удалённый доступ - 'Разрешить подключения только с компьютеров, на которых работает удалённый рабочий стол с проверкой подлинности на уровне сети'; или через групповую политику Computer Configuration - Administrative Templates - Windows Components - Remote Desktop Services.", "");
+                    }
+                    // Тип 0x03 (Negotiation Failure) или отсутствие RDP Negotiation Data у очень старых
+                    // серверов - результат неоднозначен, находка намеренно не создаётся.
+                }
+            }
+            catch (Exception) { }
+            finally { c.Close(); }
+        }
+
+        // ---- VNC: читаем список предлагаемых сервером типов аутентификации (security types) - это
+        // часть рукопожатия, которую сервер отправляет ДО ввода какого-либо пароля. Проверяем,
+        // предлагается ли тип 1 (None - без аутентификации). Пароль не отправляется, подключение
+        // дальше не продолжается. ----
+        static void Vnc(HostInfo h, PortInfo p, int timeout)
+        {
+            timeout = Math.Max(timeout, 3000);
+            bool refused;
+            TcpClient c = NetUtil.Connect(h.Ip, p.Port, timeout, out refused);
+            if (c == null) return;
+            try
+            {
+                c.ReceiveTimeout = timeout; c.SendTimeout = timeout;
+                NetworkStream ns = c.GetStream();
+                byte[] ver = new byte[12];
+                if (ReadExact(ns, ver, 12) != 12 || ver[0] != (byte)'R' || ver[1] != (byte)'F' || ver[2] != (byte)'B') return;
+                int minor = 0;
+                try { minor = int.Parse(Encoding.ASCII.GetString(ver, 8, 3)); } catch (Exception) { }
+                ns.Write(ver, 0, 12); ns.Flush(); // отвечаем той же версией, чтобы продолжить согласование
+
+                bool noneOffered = false;
+                if (minor >= 7)
+                {
+                    byte[] cnt = new byte[1];
+                    if (ReadExact(ns, cnt, 1) != 1 || cnt[0] == 0) return; // 0 - сервер отказал (строка причины), не разбираем
+                    byte[] types = new byte[cnt[0]];
+                    if (ReadExact(ns, types, cnt[0]) != cnt[0]) return;
+                    foreach (byte t in types) if (t == 1) noneOffered = true;
+                }
+                else
+                {
+                    byte[] sec = new byte[4];
+                    if (ReadExact(ns, sec, 4) != 4) return;
+                    int val = (sec[0] << 24) | (sec[1] << 16) | (sec[2] << 8) | sec[3];
+                    noneOffered = (val == 1);
+                }
+                if (noneOffered)
+                    Add(h, p.Port, "VNC-NO-AUTH", "VNC предлагает подключение без аутентификации (security type 'None')", "critical", 9.1, "confirmed",
+                        "В списке типов аутентификации, которые сервер предлагает ещё до ввода пароля, присутствует тип 'None' - подключение без каких-либо учётных данных. Любой в сети получает полный доступ к рабочему столу.",
+                        "Включите аутентификацию VNC (пароль) в настройках сервера; для TightVNC/RealVNC/x11vnc это обычно отдельная опция 'No authentication' - отключите её; ограничьте доступ к порту межсетевым экраном или используйте туннель поверх SSH/VPN.", "");
+            }
+            catch (Exception) { }
+            finally { c.Close(); }
+        }
+
+        // ---- NTP monlist (CVE-2013-5211): отправляем один mode-7 приватный запрос REQ_MON_GETLIST_1.
+        // Фиксируем только сам факт уязвимого ответа - список IP-адресов сторонних клиентов сервера
+        // из ответа НЕ извлекается и не выводится, чтобы не раскрывать чужие данные. ----
+        static void NtpMonlist(HostInfo h, PortInfo p, int timeout)
+        {
+            timeout = Math.Max(timeout, 1500);
+            try
+            {
+                byte[] req = new byte[] { 0x17, 0x00, 0x03, 0x2A, 0x00, 0x00, 0x00, 0x00 };
+                byte[] resp = Udp.Send(h.Ip, p.Port, req, timeout);
+                if (resp == null || resp.Length < 8) return;
+                bool isResponse = (resp[1] & 0x80) != 0;      // бит R (response) в auth_seq/response-поле
+                bool isError = (resp[1] & 0x40) != 0;          // бит ошибки
+                if (isResponse && !isError)
+                    Add(h, p.Port, "NTP-MONLIST", "NTP отвечает на запрос monlist (CVE-2013-5211)", "medium", 5.3, "confirmed",
+                        "Сервер ответил на устаревший приватный запрос mode-7 monlist, который раскрывает список последних клиентов, обращавшихся к серверу. Такие серверы массово использовались в 2013-2014 годах для DDoS-атак методом амплификации (короткий запрос - в разы больший ответ, да ещё и дублированный на подставной IP жертвы).",
+                        "Обновите ntpd до версии 4.2.7p26 или новее (команда monlist по умолчанию отключена), либо явно отключите в ntp.conf: добавьте 'disable monitor'. Если NTP не нужен снаружи - ограничьте порт 123/UDP межсетевым экраном.",
+                        "ответ получен, содержимое не извлекалось");
+            }
+            catch (Exception) { }
+        }
+
+        // ---- MSSQL: версия сервера через стандартный TDS PRELOGIN-хендшейк (без учётных данных,
+        // как это делает любой клиент до начала аутентификации). ----
+        static void Mssql(HostInfo h, PortInfo p, int timeout)
+        {
+            timeout = Math.Max(timeout, 3000);
+            bool refused;
+            TcpClient c = NetUtil.Connect(h.Ip, p.Port, timeout, out refused);
+            if (c == null) return;
+            try
+            {
+                c.ReceiveTimeout = timeout; c.SendTimeout = timeout;
+                NetworkStream ns = c.GetStream();
+                byte[] req = new byte[] {
+                    0x12, 0x01, 0x00, 0x14, 0x00, 0x00, 0x01, 0x00,   // заголовок TDS: тип 0x12 (Pre-Login), длина 20
+                    0x00, 0x00, 0x06, 0x00, 0x06,                      // опция VERSION: offset=6, length=6
+                    0xFF,                                              // терминатор
+                    0x00, 0x00, 0x00, 0x00, 0x00, 0x00                 // данные версии клиента (не важны)
+                };
+                ns.Write(req, 0, req.Length); ns.Flush();
+                byte[] hdr = new byte[8];
+                if (ReadExact(ns, hdr, 8) != 8 || hdr[0] != 0x04) return; // 0x04 = Tabular Result (ответ PRELOGIN)
+                int len = (hdr[2] << 8) | hdr[3];
+                if (len < 8 || len > 4096) return;
+                byte[] payload = new byte[len - 8];
+                if (ReadExact(ns, payload, payload.Length) != payload.Length) return;
+                for (int i = 0; i + 4 < payload.Length && payload[i] != 0xFF; i += 5)
+                {
+                    if (payload[i] == 0x00) // токен VERSION
+                    {
+                        int off = (payload[i + 1] << 8) | payload[i + 2];
+                        int dl = (payload[i + 3] << 8) | payload[i + 4];
+                        if (dl >= 4 && off >= 0 && off + 4 <= payload.Length)
+                        {
+                            string ver = payload[off] + "." + payload[off + 1] + "." + ((payload[off + 2] << 8) | payload[off + 3]);
+                            p.Product = "Microsoft SQL Server";
+                            p.Version = ver;
+                            p.Banner = "MSSQL TDS version " + ver;
+                        }
+                        break;
+                    }
+                }
+            }
+            catch (Exception) { }
+            finally { c.Close(); }
+        }
+
+        // ---- PostgreSQL: отправляем обычный StartupMessage (как любой клиент) и смотрим, какой тип
+        // аутентификации требует сервер. Если сервер сразу отвечает AuthenticationOk (тип 0) - значит,
+        // доступ разрешён без пароля (trust-аутентификация). Сам пароль нигде не передаётся. ----
+        static void Postgres(HostInfo h, PortInfo p, int timeout)
+        {
+            timeout = Math.Max(timeout, 3000);
+            bool refused;
+            TcpClient c = NetUtil.Connect(h.Ip, p.Port, timeout, out refused);
+            if (c == null) return;
+            try
+            {
+                c.ReceiveTimeout = timeout; c.SendTimeout = timeout;
+                NetworkStream ns = c.GetStream();
+                byte[] user = Encoding.ASCII.GetBytes("user\0netwarden\0\0");
+                int total = 4 + 4 + user.Length;
+                byte[] req = new byte[total];
+                req[0] = (byte)((total >> 24) & 0xFF); req[1] = (byte)((total >> 16) & 0xFF);
+                req[2] = (byte)((total >> 8) & 0xFF); req[3] = (byte)(total & 0xFF);
+                req[4] = 0x00; req[5] = 0x03; req[6] = 0x00; req[7] = 0x00; // ProtocolVersion 3.0
+                Array.Copy(user, 0, req, 8, user.Length);
+                ns.Write(req, 0, req.Length); ns.Flush();
+                byte[] type = new byte[1];
+                if (ReadExact(ns, type, 1) != 1) return;
+                if (type[0] != (byte)'R') return; // не AuthenticationXXX (например, 'E' ErrorResponse из-за pg_hba) - не разбираем
+                byte[] lenb = new byte[4];
+                if (ReadExact(ns, lenb, 4) != 4) return;
+                byte[] code = new byte[4];
+                if (ReadExact(ns, code, 4) != 4) return;
+                int authType = (code[0] << 24) | (code[1] << 16) | (code[2] << 8) | code[3];
+                p.Product = "PostgreSQL";
+                if (authType == 0)
+                    Add(h, p.Port, "PG-TRUST-AUTH", "PostgreSQL принимает подключение без пароля (trust-аутентификация)", "critical", 9.1, "confirmed",
+                        "Сервер согласился на подключение сразу после StartupMessage, без запроса пароля. Это означает метод аутентификации 'trust' в pg_hba.conf для адреса сканирования - любой, кто может подключиться по сети, получает доступ от имени указанного пользователя без пароля.",
+                        "Измените метод аутентификации в pg_hba.conf с 'trust' на 'scram-sha-256' (или хотя бы 'md5') для внешних адресов; оставляйте 'trust' только для подключений с localhost, если это осознанно нужно.", "");
+            }
+            catch (Exception) { }
+            finally { c.Close(); }
         }
 
         static void Smb(HostInfo h, PortInfo p, int timeout)
@@ -1888,7 +1989,6 @@ namespace NetWarden
         public int Timeout = 1500, Threads = 300;
         public bool SkipDiscovery;
         public bool ScanUdp = true;
-        public bool ScanBrute;
         public volatile bool Cancel;
         public volatile bool Done;
         public string Stage = "";
@@ -2056,7 +2156,7 @@ namespace NetWarden
                         h.Vendor = Oui.Lookup(h.Mac);
                         h.MacInfo = Oui.Describe(h.Mac);
                         OsDetect.Guess(h);
-                        Checks.Run(h, Timeout, ScanBrute);
+                        Checks.Run(h, Timeout);
                         foreach (Finding f in h.Findings)
                             Log.Enqueue("    [" + f.Severity.ToUpper() + "] " + h.Ip + ":" + f.Port + " " + f.Title);
                         Finished.Enqueue(h);
@@ -2245,7 +2345,7 @@ namespace NetWarden
                 string json;
                 using (WebClient wc = new WebClient())
                 {
-                    wc.Headers.Add("User-Agent", "NetWarden/0.7 (security scanner)");
+                    wc.Headers.Add("User-Agent", "NetWarden/0.8 (security scanner)");
                     json = wc.DownloadString("https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json");
                 }
                 json = json.Trim();
@@ -2285,7 +2385,7 @@ namespace NetWarden
                     string json;
                     using (WebClient wc = new WebClient())
                     {
-                        wc.Headers.Add("User-Agent", "NetWarden/0.7 (security scanner)");
+                        wc.Headers.Add("User-Agent", "NetWarden/0.8 (security scanner)");
                         json = wc.DownloadString(url);
                     }
                     json = json.Trim();
@@ -2352,7 +2452,7 @@ namespace NetWarden
                 {
                     using (WebClient wc = new WebClient())
                     {
-                        wc.Headers.Add("User-Agent", "NetWarden/0.7 (security scanner)");
+                        wc.Headers.Add("User-Agent", "NetWarden/0.8 (security scanner)");
                         wc.Headers.Add("Accept", "application/json");
                         json = wc.DownloadString(url);
                     }
@@ -3685,7 +3785,7 @@ Linux: sudo systemctl disable --now telnet.socket   (или отключите �
         NetMapPanel netMap;
         ListView devLv, portLv;
         Button btnMyNet;
-        CheckBox chkUdp, chkBrute;
+        CheckBox chkUdp;
         TextBox tbCustomPorts;
         Button btnUpdateDb;
         ToolTip tip = new ToolTip();
@@ -3816,7 +3916,7 @@ Linux: sudo systemctl disable --now telnet.socket   (или отключите �
 
         public MainForm()
         {
-            Text = "NetWarden 0.7 - аудит безопасности сети";
+            Text = "NetWarden 0.8 - аудит безопасности сети";
             ClientSize = new Size(1220, 820);
             StartPosition = FormStartPosition.CenterScreen;
             Font = new Font("Segoe UI", 9f);
@@ -3881,14 +3981,9 @@ Linux: sudo systemctl disable --now telnet.socket   (или отключите �
             tip.SetToolTip(chkSkip, "Режим -Pn: не проверять, \"жив\" ли хост (ARP/ping/TCP), а сразу сканировать порты у всех указанных адресов.\n" +
                 "Включайте, если хосты блокируют ping и TCP-пробы обнаружения (тогда без этой галочки они ошибочно считаются выключенными),\n" +
                 "например за строгим файрволом. Минус: сканирование идёт по всем адресам диапазона и занимает намного больше времени.");
-            chkBrute = new CheckBox(); chkBrute.Text = "Слабые пароли"; chkBrute.Location = new Point(218, 42); chkBrute.Width = 135;
-            chkBrute.ForeColor = Theme.TextMain; chkBrute.FlatStyle = FlatStyle.Flat;
-            tip.SetToolTip(chkBrute, "Проверка FTP и веб-форм HTTP Basic Auth по короткому встроенному словарю типовых пар логин/пароль (admin/admin и т.п.).\n" +
-                "Медленнее обычного скана и создаёт неудачные попытки входа на целевых системах - используйте только на системах с разрешением.\n" +
-                "SSH, RDP и большинство СУБД не проверяются: для них нужна полная реализация протокола, которой в этой сборке нет (см. README).");
             btnUpdateDb = new NeoButton(); btnUpdateDb.Text = "ОБНОВИТЬ БАЗЫ CVE"; btnUpdateDb.Location = new Point(365, 37);
             btnUpdateDb.Size = new Size(180, 27); btnUpdateDb.Click += OnUpdateDb;
-            paramsCard.Controls.AddRange(new Control[] { l1, tbTargets, btnMyNet, cbProfile, tbCustomPorts, chkUdp, chkSkip, chkBrute, btnUpdateDb });
+            paramsCard.Controls.AddRange(new Control[] { l1, tbTargets, btnMyNet, cbProfile, tbCustomPorts, chkUdp, chkSkip, btnUpdateDb });
 
             ImageList deviceIcons = BuildDeviceIcons();
 
@@ -4024,7 +4119,6 @@ Linux: sudo systemctl disable --now telnet.socket   (или отключите �
                 sc.Threads = ProfThreads[pi];
                 sc.SkipDiscovery = chkSkip.Checked;
                 sc.ScanUdp = chkUdp.Checked;
-                sc.ScanBrute = chkBrute.Checked;
             }
             catch (Exception ex)
             {
