@@ -1866,11 +1866,22 @@ namespace NetWarden
     // без активного сканирования чужих адресов) и проверка почтовых DNS-записей SPF/DMARC. ----
     static class ExternalChecks
     {
+        class TimedWebClient2 : WebClient
+        {
+            public int Timeout = 1500;
+            protected override WebRequest GetWebRequest(Uri address)
+            {
+                WebRequest r = base.GetWebRequest(address);
+                r.Timeout = Timeout;
+                return r;
+            }
+        }
+
         public static string GetExternalIp(int timeoutMs)
         {
             try
             {
-                using (TimedWebClient wc = new TimedWebClient())
+                using (TimedWebClient2 wc = new TimedWebClient2())
                 {
                     wc.Timeout = timeoutMs;
                     wc.Headers.Add("User-Agent", "NetWarden (security scanner)");
