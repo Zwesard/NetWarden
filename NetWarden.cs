@@ -1,4 +1,4 @@
-// NetWarden 0.9 - сетевой сканер уязвимостей и аудит безопасности сети для Windows.
+// NetWarden 0.10 - сетевой сканер уязвимостей и аудит безопасности сети для Windows.
 // Один файл, C# 5, компилируется встроенным в Windows csc.exe. Сканируйте только свои системы или с разрешения владельца.
 using System;
 using System.Collections;
@@ -2563,7 +2563,34 @@ namespace NetWarden
                 sb.Append("<div class=\"card\" style=\"border-top:4px solid ").Append(Hex(Sev.Col(s))).Append("\"><b>").Append(cnt)
                   .Append("</b>").Append(Sev.Ru(s)).Append("</div>");
             }
+            int baseline = BaselineScore(r);
+            string baselineColor = baseline >= 80 ? "#56cc9d" : baseline >= 50 ? "#ff7a3d" : "#ff3d5a";
+            sb.Append("<div class=\"card\" style=\"border-top:4px solid ").Append(baselineColor).Append("\"><b>").Append(baseline)
+              .Append("</b>Баллов защищённости <small>(собственная методика NetWarden)</small></div>");
             sb.Append("</div>");
+
+            // ---- Отдельная секция для находок уровня сети в целом (не привязаны к одной службе
+            // конкретного хоста): предупреждение о внешней экспозиции портов и обнаружение
+            // нескольких DHCP-серверов в сегменте. ----
+            List<KeyValuePair<HostInfo, Finding>> netWide = new List<KeyValuePair<HostInfo, Finding>>();
+            foreach (HostInfo h in r.Hosts)
+                foreach (Finding f in h.Findings)
+                    if (IsNetworkWide(f.Id)) netWide.Add(new KeyValuePair<HostInfo, Finding>(h, f));
+            if (netWide.Count > 0)
+            {
+                sb.Append("<h2>Сеть в целом</h2><p class=\"m\">Эти находки описывают периметр или сегмент сети целиком, а не уязвимость конкретной службы одного хоста.</p>");
+                foreach (KeyValuePair<HostInfo, Finding> kv in netWide)
+                {
+                    Finding f = kv.Value;
+                    sb.Append("<div class=\"f\"><span class=\"b\" style=\"background:").Append(Hex(Sev.Col(f.Severity))).Append("\">")
+                      .Append(Sev.Ru(f.Severity)).Append("</span> <b>").Append(E(f.Title)).Append("</b> <i>(хост ").Append(E(kv.Key.Ip)).Append(")</i>");
+                    if (f.Desc != "") sb.Append("<p>").Append(E(f.Desc)).Append("</p>");
+                    if (f.Attack != "") sb.Append("<p><b>Как может воспользоваться злоумышленник:</b> ").Append(E(f.Attack)).Append("</p>");
+                    if (f.Rec != "") sb.Append("<p><b>Рекомендация:</b> ").Append(E(f.Rec)).Append("</p>");
+                    sb.Append("<p class=\"m\">Источник: ").Append(E(f.Source)).Append("</p></div>");
+                }
+            }
+
             foreach (HostInfo h in r.Hosts)
             {
                 sb.Append("<h2>").Append(E(h.Ip)).Append(" <small>").Append(E(h.Name)).Append("</small></h2>");
@@ -2576,7 +2603,8 @@ namespace NetWarden
                       .Append("</td><td>").Append(E((p.Product + " " + p.Version).Trim()))
                       .Append("</td><td class=\"m\">").Append(E(p.Banner.Length > 80 ? p.Banner.Substring(0, 80) : p.Banner)).Append("</td></tr>");
                 sb.Append("</table>");
-                List<Finding> fl = new List<Finding>(h.Findings);
+                List<Finding> fl = new List<Finding>();
+                foreach (Finding f0 in h.Findings) if (!IsNetworkWide(f0.Id)) fl.Add(f0);
                 fl.Sort(delegate(Finding a, Finding b) { return Sev.Idx(a.Severity).CompareTo(Sev.Idx(b.Severity)); });
                 foreach (Finding f in fl)
                 {
@@ -2600,16 +2628,75 @@ namespace NetWarden
             return sb.ToString();
         }
 
+        // ---- Базовая оценка защищённости (0-100): собственная упрощённая методика NetWarden,
+        // вдохновлённая духом контролей CIS (минимизация поверхности атаки, честная аутентификация),
+        // НЕ является официальной сертификацией соответствия CIS Benchmark - явно так и подписана. ----
+        public static int BaselineScore(ScanResult r)
+        {
+            int score = 100;
+            foreach (KeyValuePair<HostInfo, Finding> kv in Pairs(r))
+            {
+                if (IsNetworkWide(kv.Value.Id)) continue; // сетевые находки не штрафуют оценку конкретного хоста
+                switch (kv.Value.Severity)
+                {
+                    case "critical": score -= 8; break;
+                    case "high": score -= 5; break;
+                    case "medium": score -= 2; break;
+                    case "low": score -= 1; break;
+                }
+            }
+            return score < 0 ? 0 : score;
+        }
+
+        // ---- Экспорт в Common Event Format (CEF) - стандартный строковый формат для приёма
+        // событий в SIEM (ArcSight, Splunk, QRadar и т.п.). Одна строка на находку. ----
+        public static string Cef(ScanResult r)
+        {
+            StringBuilder sb = new StringBuilder();
+            foreach (KeyValuePair<HostInfo, Finding> kv in Pairs(r))
+            {
+                Finding f = kv.Value;
+                int cefSev = f.Severity == "critical" ? 10 : f.Severity == "high" ? 7 : f.Severity == "medium" ? 5 : f.Severity == "low" ? 3 : 1;
+                sb.Append("CEF:0|NetWarden|NetWarden|").Append(VersionTag).Append('|')
+                  .Append(CefEsc(f.Id, true)).Append('|').Append(CefEsc(f.Title, true)).Append('|').Append(cefSev).Append('|');
+                sb.Append("src=").Append(kv.Key.Ip).Append(" dpt=").Append(f.Port)
+                  .Append(" cs1Label=confidence cs1=").Append(f.Conf)
+                  .Append(" cn1Label=cvss cn1=").Append(f.Cvss.ToString("0.0", CultureInfo.InvariantCulture));
+                if (f.Cve != "") sb.Append(" cs2Label=cve cs2=").Append(CefEsc(f.Cve, false));
+                sb.Append(" cs3Label=scope cs3=").Append(IsNetworkWide(f.Id) ? "network" : "host");
+                sb.Append(" msg=").Append(CefEsc(f.Desc, false));
+                sb.Append("\r\n");
+            }
+            return sb.ToString();
+        }
+
+        const string VersionTag = "0.10";
+
+        static string CefEsc(string s, bool header)
+        {
+            if (s == null) s = "";
+            s = s.Replace("\\", "\\\\");
+            s = header ? s.Replace("|", "\\|") : s.Replace("=", "\\=");
+            s = s.Replace("\r", " ").Replace("\n", " ");
+            return s;
+        }
+
+        static bool IsNetworkWide(string id)
+        {
+            return id.StartsWith("EXT-EXPOSURE-RISK-") || id == "DHCP-MULTIPLE-SERVERS";
+        }
+
         static string Q(string s) { return "\"" + (s ?? "").Replace("\"", "\"\"") + "\""; }
 
         public static string Csv(ScanResult r)
         {
             StringBuilder sb = new StringBuilder();
-            sb.Append("host;hostname;os;mac;port;severity;cvss;id;title;cve;kev;epss;confidence;recommendation;attack;source\r\n");
+            sb.Append("scope;host;hostname;os;mac;port;severity;cvss;id;title;cve;kev;epss;confidence;recommendation;attack;source\r\n");
             foreach (KeyValuePair<HostInfo, Finding> kv in Pairs(r))
             {
                 Finding f = kv.Value;
-                sb.Append(Q(kv.Key.Ip)).Append(';').Append(Q(kv.Key.Name)).Append(';').Append(Q(kv.Key.Os)).Append(';').Append(Q(kv.Key.Mac)).Append(';').Append(f.Port).Append(';')
+                sb.Append(IsNetworkWide(f.Id) ? "network" : "host").Append(';')
+                  .Append(Q(kv.Key.Ip)).Append(';').Append(Q(kv.Key.Name)).Append(';').Append(Q(kv.Key.Os)).Append(';').Append(Q(kv.Key.Mac)).Append(';').Append(f.Port).Append(';')
                   .Append(f.Severity).Append(';').Append(f.Cvss.ToString("0.0", CultureInfo.InvariantCulture)).Append(';')
                   .Append(Q(f.Id)).Append(';').Append(Q(f.Title)).Append(';').Append(Q(f.Cve)).Append(';')
                   .Append(f.Kev ? "1" : "0").Append(';').Append(f.Epss >= 0 ? f.Epss.ToString("0.000", CultureInfo.InvariantCulture) : "").Append(';')
@@ -2683,7 +2770,7 @@ namespace NetWarden
                 string json;
                 using (WebClient wc = new WebClient())
                 {
-                    wc.Headers.Add("User-Agent", "NetWarden/0.9 (security scanner)");
+                    wc.Headers.Add("User-Agent", "NetWarden/0.10 (security scanner)");
                     json = wc.DownloadString("https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json");
                 }
                 json = json.Trim();
@@ -2723,7 +2810,7 @@ namespace NetWarden
                     string json;
                     using (WebClient wc = new WebClient())
                     {
-                        wc.Headers.Add("User-Agent", "NetWarden/0.9 (security scanner)");
+                        wc.Headers.Add("User-Agent", "NetWarden/0.10 (security scanner)");
                         json = wc.DownloadString(url);
                     }
                     json = json.Trim();
@@ -2790,7 +2877,7 @@ namespace NetWarden
                 {
                     using (WebClient wc = new WebClient())
                     {
-                        wc.Headers.Add("User-Agent", "NetWarden/0.9 (security scanner)");
+                        wc.Headers.Add("User-Agent", "NetWarden/0.10 (security scanner)");
                         wc.Headers.Add("Accept", "application/json");
                         json = wc.DownloadString(url);
                     }
@@ -4254,7 +4341,7 @@ Linux: sudo systemctl disable --now telnet.socket   (или отключите �
 
         public MainForm()
         {
-            Text = "NetWarden 0.9 - аудит безопасности сети";
+            Text = "NetWarden 0.10 - аудит безопасности сети";
             ClientSize = new Size(1220, 820);
             StartPosition = FormStartPosition.CenterScreen;
             Font = new Font("Segoe UI", 9f);
@@ -5068,12 +5155,12 @@ Linux: sudo systemctl disable --now telnet.socket   (или отключите �
         {
             if (current == null) { MessageBox.Show(this, "Нет результатов для экспорта.", "NetWarden"); return; }
             SaveFileDialog d = new SaveFileDialog();
-            d.Filter = "HTML-отчёт (*.html)|*.html|CSV (*.csv)|*.csv";
+            d.Filter = "HTML-отчёт (*.html)|*.html|CSV (*.csv)|*.csv|CEF для SIEM (*.cef)|*.cef";
             d.FileName = "netwarden-" + current.Id;
             if (d.ShowDialog(this) != DialogResult.OK) return;
             try
             {
-                string text = d.FilterIndex == 2 ? Report.Csv(current) : Report.Html(current);
+                string text = d.FilterIndex == 2 ? Report.Csv(current) : d.FilterIndex == 3 ? Report.Cef(current) : Report.Html(current);
                 File.WriteAllText(d.FileName, text, new UTF8Encoding(true));
                 status.Text = "Отчёт сохранён: " + d.FileName;
             }
