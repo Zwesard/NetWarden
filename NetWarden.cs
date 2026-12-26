@@ -1,4 +1,4 @@
-// NetWarden 0.10 - сетевой сканер уязвимостей и аудит безопасности сети для Windows.
+// NetWarden 0.11 - сетевой сканер уязвимостей и аудит безопасности сети для Windows.
 // Один файл, C# 5, компилируется встроенным в Windows csc.exe. Сканируйте только свои системы или с разрешения владельца.
 using System;
 using System.Collections;
@@ -1926,6 +1926,73 @@ namespace NetWarden
             }
         }
 
+        // ---- Опциональная сверка с Shodan InternetDB: публичный, бесключевой API, отдающий уже
+        // СОБРАННЫЕ ранее сведения о заданном IP (ничего не сканирует по нашему запросу прямо
+        // сейчас). Используется только если пользователь явно включил эту опцию - запрос отправляет
+        // внешний IP пользователя третьей стороне (Shodan), и пользователь должен это осознавать. ----
+        public static void ShodanCheck(ScanResult r, string externalIp, int timeoutMs)
+        {
+            if (externalIp == "") return;
+            try
+            {
+                string json;
+                using (TimedWebClient2 wc = new TimedWebClient2())
+                {
+                    wc.Timeout = timeoutMs;
+                    wc.Headers.Add("User-Agent", "NetWarden (security scanner)");
+                    json = wc.DownloadString("https://internetdb.shodan.io/" + externalIp);
+                }
+                JavaScriptSerializer js = new JavaScriptSerializer();
+                Dictionary<string, object> data = js.Deserialize<Dictionary<string, object>>(json);
+
+                List<int> shodanPorts = new List<int>();
+                object portsObj;
+                if (data.TryGetValue("ports", out portsObj))
+                    foreach (object o in (object[])portsObj) shodanPorts.Add(Convert.ToInt32(o));
+
+                List<string> vulns = new List<string>();
+                object vulnsObj;
+                if (data.TryGetValue("vulns", out vulnsObj))
+                    foreach (object o in (object[])vulnsObj) vulns.Add(Convert.ToString(o));
+
+                foreach (HostInfo h in r.Hosts)
+                    foreach (PortInfo p in h.Ports)
+                        if (p.Proto == "tcp" && shodanPorts.Contains(p.Port))
+                        {
+                            Finding f = new Finding();
+                            f.Id = "EXT-SHODAN-CONFIRMED-" + p.Port;
+                            f.Title = "Порт " + p.Port + " подтверждённо виден из интернета (данные Shodan InternetDB)";
+                            f.Severity = RiskyIfExposed.ContainsKey(p.Port) ? "high" : "medium";
+                            f.Cvss = 0; f.Conf = "confirmed"; f.Port = p.Port;
+                            f.Desc = "В отличие от локального предупреждения \"порт найден внутри сети\", это подтверждено третьей стороной (Shodan InternetDB): ваш внешний IP " + externalIp + " уже числится у них с этим открытым портом, то есть он реально виден любому в интернете прямо сейчас.";
+                            f.Rec = "Если это не нужно снаружи - закройте проброс порта " + p.Port + " на роутере. Если нужно - убедитесь, что служба использует актуальную версию, сильную аутентификацию и, где возможно, ограничение по IP.";
+                            f.Attack = "Любой в интернете, включая автоматизированные сканеры злоумышленников (сами использующие базы вроде Shodan для поиска целей), уже видит этот порт открытым и может сразу пробовать атаки на конкретную службу.";
+                            f.Source = "Shodan InternetDB (внешний IP отправлен third-party сервису с согласия пользователя)";
+                            lock (h.Findings) { h.Findings.Add(f); }
+                        }
+
+                if (vulns.Count > 0)
+                {
+                    HostInfo target = null;
+                    foreach (HostInfo h in r.Hosts) if (shodanPorts.Count > 0) { target = h; break; }
+                    if (target == null && r.Hosts.Count > 0) target = r.Hosts[0];
+                    if (target != null)
+                    {
+                        Finding f = new Finding();
+                        f.Id = "EXT-SHODAN-VULNS";
+                        f.Title = "Shodan связывает ваш внешний IP с " + vulns.Count + " известными CVE";
+                        f.Severity = "high"; f.Cvss = 0; f.Conf = "informational"; f.Port = 0;
+                        f.Desc = "Shodan InternetDB указывает, что по вашему внешнему IP ранее были замечены признаки уязвимостей: " + string.Join(", ", vulns.ToArray()) + ". Это может относиться к любой из открытых снаружи служб - проверьте вручную каждую CVE и версию соответствующего ПО.";
+                        f.Rec = "Сверьте перечисленные CVE с версиями ПО, которое у вас реально работает и доступно извне; обновите уязвимое ПО или ограничьте доступ к нему.";
+                        f.Attack = "";
+                        f.Source = "Shodan InternetDB (внешний IP отправлен third-party сервису с согласия пользователя)";
+                        lock (target.Findings) { target.Findings.Add(f); }
+                    }
+                }
+            }
+            catch (Exception) { } // IP не найден в базе Shodan (404) - это нормально, значит данных просто нет
+        }
+
         public static List<Finding> CheckEmailDns(string domain, int timeoutMs)
         {
             List<Finding> list = new List<Finding>();
@@ -2289,6 +2356,44 @@ namespace NetWarden
             finally { if (s != null) s.Close(); }
             return servers;
         }
+
+        // ---- Упрощённое (не пассивное) обнаружение возможного ARP-спуфинга: читаем системную
+        // ARP-таблицу Windows (arp -a) и ищем один и тот же MAC-адрес, отвечающий за несколько
+        // разных IP. Это НЕ настоящий детект атаки в реальном времени (сырые сокеты/перехват
+        // трафика не используются - только снимок уже имеющейся у ОС таблицы), но не требует
+        // внешних библиотек (Npcap) и ловит уже состоявшуюся подмену, если она отразилась в кэше. ----
+        public static List<string> ArpDuplicates(int timeoutMs)
+        {
+            List<string> warnings = new List<string>();
+            try
+            {
+                ProcessStartInfo psi = new ProcessStartInfo("arp", "-a");
+                psi.RedirectStandardOutput = true; psi.UseShellExecute = false; psi.CreateNoWindow = true;
+                using (Process proc = Process.Start(psi))
+                {
+                    string output = proc.StandardOutput.ReadToEnd();
+                    proc.WaitForExit(timeoutMs);
+
+                    Dictionary<string, List<string>> macToIps = new Dictionary<string, List<string>>();
+                    foreach (string line in output.Split('\n'))
+                    {
+                        Match m = Regex.Match(line, @"(\d+\.\d+\.\d+\.\d+)\s+([0-9a-fA-F]{2}(-[0-9a-fA-F]{2}){5})\s+(dynamic|static)", RegexOptions.IgnoreCase);
+                        if (!m.Success) continue;
+                        string ip = m.Groups[1].Value;
+                        string mac = m.Groups[2].Value.ToLowerInvariant();
+                        if (mac == "ff-ff-ff-ff-ff-ff" || mac.StartsWith("01-00-5e") || mac == "00-00-00-00-00-00") continue; // broadcast/multicast/пусто
+                        List<string> ips;
+                        if (!macToIps.TryGetValue(mac, out ips)) { ips = new List<string>(); macToIps[mac] = ips; }
+                        if (!ips.Contains(ip)) ips.Add(ip);
+                    }
+                    foreach (KeyValuePair<string, List<string>> kv in macToIps)
+                        if (kv.Value.Count > 1)
+                            warnings.Add(string.Join(", ", kv.Value.ToArray()) + " -> " + kv.Key);
+                }
+            }
+            catch (Exception) { } // команда arp может отсутствовать/быть недоступна - тихо пропускаем
+            return warnings;
+        }
     }
 
     class Scanner
@@ -2299,6 +2404,7 @@ namespace NetWarden
         public int Timeout = 1500, Threads = 300;
         public bool SkipDiscovery;
         public bool ScanUdp = true;
+        public bool UseShodan; // опционально, по умолчанию выключено - отправляет внешний IP стороннему сервису
         public volatile bool Cancel;
         public volatile bool Done;
         public string Stage = "";
@@ -2507,6 +2613,37 @@ namespace NetWarden
                     catch (Exception) { }
                 }
 
+                if (!Cancel)
+                {
+                    Stage = "Проверка ARP-таблицы на дублирующиеся MAC";
+                    try
+                    {
+                        List<string> arpWarnings = NetworkChecks.ArpDuplicates(3000);
+                        foreach (string w in arpWarnings)
+                        {
+                            // формат: "ip1, ip2 -> mac"
+                            int arrow = w.IndexOf(" -> ");
+                            if (arrow < 0) continue;
+                            string ipsStr = w.Substring(0, arrow);
+                            string mac = w.Substring(arrow + 4);
+                            string[] ips = ipsStr.Split(new string[] { ", " }, StringSplitOptions.None);
+                            foreach (HostInfo h in alive)
+                                if (Array.IndexOf(ips, h.Ip) >= 0)
+                                {
+                                    Finding f = new Finding();
+                                    f.Id = "ARP-DUPLICATE-MAC"; f.Title = "Один MAC-адрес отвечает за несколько IP в локальной ARP-таблице";
+                                    f.Severity = "medium"; f.Cvss = 5.3; f.Conf = "informational"; f.Port = 0;
+                                    f.Desc = "В ARP-таблице этого компьютера за адресом " + mac + " числятся сразу несколько IP: " + ipsStr + ". Это может быть признаком ARP-спуфинга (один узел выдаёт себя за несколько других, например за шлюз), но также бывает у легитимных конфигураций (виртуализация, кластеры с общим MAC, мульти-IP на одном сетевом адаптере) - проверка основана только на снимке уже имеющейся таблицы, а не на перехвате трафика в реальном времени, поэтому возможны и ложные срабатывания, и пропуск реальной атаки.";
+                                    f.Rec = "Проверьте вручную, не является ли это ожидаемой конфигурацией (кластер, виртуальная машина с несколькими адресами). Если нет - физически найдите устройство с этим MAC-адресом и исключите его из сети; рассмотрите включение Dynamic ARP Inspection на управляемых коммутаторах.";
+                                    f.Attack = "При успешном ARP-спуфинге злоумышленник выдаёт свой узел за шлюз или другой доверенный хост в локальной сети, перенаправляя на себя трафик жертвы для перехвата (MITM), чтения паролей в незашифрованных протоколах или внедрения вредоносного содержимого.";
+                                    f.Source = "Проверка ARP-таблицы NetWarden (снимок, не перехват трафика)";
+                                    lock (h.Findings) { h.Findings.Add(f); }
+                                }
+                        }
+                    }
+                    catch (Exception) { }
+                }
+
                 Result.Finished = DateTime.Now;
                 Log.Enqueue(Cancel ? "Сканирование остановлено" : "Сканирование завершено");
             }
@@ -2683,7 +2820,8 @@ namespace NetWarden
 
         static bool IsNetworkWide(string id)
         {
-            return id.StartsWith("EXT-EXPOSURE-RISK-") || id == "DHCP-MULTIPLE-SERVERS";
+            return id.StartsWith("EXT-EXPOSURE-RISK-") || id == "DHCP-MULTIPLE-SERVERS"
+                || id.StartsWith("EXT-SHODAN-") || id == "ARP-DUPLICATE-MAC";
         }
 
         static string Q(string s) { return "\"" + (s ?? "").Replace("\"", "\"\"") + "\""; }
@@ -2770,7 +2908,7 @@ namespace NetWarden
                 string json;
                 using (WebClient wc = new WebClient())
                 {
-                    wc.Headers.Add("User-Agent", "NetWarden/0.10 (security scanner)");
+                    wc.Headers.Add("User-Agent", "NetWarden/0.11 (security scanner)");
                     json = wc.DownloadString("https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json");
                 }
                 json = json.Trim();
@@ -2810,7 +2948,7 @@ namespace NetWarden
                     string json;
                     using (WebClient wc = new WebClient())
                     {
-                        wc.Headers.Add("User-Agent", "NetWarden/0.10 (security scanner)");
+                        wc.Headers.Add("User-Agent", "NetWarden/0.11 (security scanner)");
                         json = wc.DownloadString(url);
                     }
                     json = json.Trim();
@@ -2877,7 +3015,7 @@ namespace NetWarden
                 {
                     using (WebClient wc = new WebClient())
                     {
-                        wc.Headers.Add("User-Agent", "NetWarden/0.10 (security scanner)");
+                        wc.Headers.Add("User-Agent", "NetWarden/0.11 (security scanner)");
                         wc.Headers.Add("Accept", "application/json");
                         json = wc.DownloadString(url);
                     }
@@ -4210,7 +4348,7 @@ Linux: sudo systemctl disable --now telnet.socket   (или отключите �
         NetMapPanel netMap;
         ListView devLv, portLv;
         Button btnMyNet;
-        CheckBox chkUdp;
+        CheckBox chkUdp, chkShodan;
         TextBox tbCustomPorts;
         Button btnUpdateDb;
         ToolTip tip = new ToolTip();
@@ -4341,7 +4479,7 @@ Linux: sudo systemctl disable --now telnet.socket   (или отключите �
 
         public MainForm()
         {
-            Text = "NetWarden 0.10 - аудит безопасности сети";
+            Text = "NetWarden 0.11 - аудит безопасности сети";
             ClientSize = new Size(1220, 820);
             StartPosition = FormStartPosition.CenterScreen;
             Font = new Font("Segoe UI", 9f);
@@ -4406,12 +4544,17 @@ Linux: sudo systemctl disable --now telnet.socket   (или отключите �
             tip.SetToolTip(chkSkip, "Режим -Pn: не проверять, \"жив\" ли хост (ARP/ping/TCP), а сразу сканировать порты у всех указанных адресов.\n" +
                 "Включайте, если хосты блокируют ping и TCP-пробы обнаружения (тогда без этой галочки они ошибочно считаются выключенными),\n" +
                 "например за строгим файрволом. Минус: сканирование идёт по всем адресам диапазона и занимает намного больше времени.");
-            btnUpdateDb = new NeoButton(); btnUpdateDb.Text = "ОБНОВИТЬ БАЗЫ CVE"; btnUpdateDb.Location = new Point(365, 37);
+            chkShodan = new CheckBox(); chkShodan.Text = "Сверить с Shodan"; chkShodan.Location = new Point(218, 42); chkShodan.Width = 150;
+            chkShodan.ForeColor = Theme.TextMain; chkShodan.FlatStyle = FlatStyle.Flat;
+            tip.SetToolTip(chkShodan, "ВНИМАНИЕ: при включении ваш внешний IP-адрес отправляется стороннему публичному сервису Shodan InternetDB " +
+                "(internetdb.shodan.io), чтобы узнать, что уже известно о вашем IP из интернета - открытые порты и известные CVE. " +
+                "Shodan не сканирует вас по запросу - отдаёт уже собранные ранее данные. По умолчанию выключено.");
+            btnUpdateDb = new NeoButton(); btnUpdateDb.Text = "ОБНОВИТЬ БАЗЫ CVE"; btnUpdateDb.Location = new Point(378, 37);
             btnUpdateDb.Size = new Size(180, 27); btnUpdateDb.Click += OnUpdateDb;
-            btnEmail = new NeoButton(); btnEmail.Text = "SPF / DMARC"; btnEmail.Location = new Point(553, 37);
+            btnEmail = new NeoButton(); btnEmail.Text = "SPF / DMARC"; btnEmail.Location = new Point(566, 37);
             btnEmail.Size = new Size(130, 27); btnEmail.Click += OnEmailCheck;
             tip.SetToolTip(btnEmail, "Проверка почтовых DNS-записей (SPF/DMARC) произвольного домена на защиту от подмены отправителя. Обычные DNS-запросы, ничего активного к почтовым серверам домена не отправляется.");
-            paramsCard.Controls.AddRange(new Control[] { l1, tbTargets, btnMyNet, cbProfile, tbCustomPorts, chkUdp, chkSkip, btnUpdateDb, btnEmail });
+            paramsCard.Controls.AddRange(new Control[] { l1, tbTargets, btnMyNet, cbProfile, tbCustomPorts, chkUdp, chkSkip, chkShodan, btnUpdateDb, btnEmail });
 
             ImageList deviceIcons = BuildDeviceIcons();
 
@@ -4550,6 +4693,7 @@ Linux: sudo systemctl disable --now telnet.socket   (или отключите �
                 sc.Threads = ProfThreads[pi];
                 sc.SkipDiscovery = chkSkip.Checked;
                 sc.ScanUdp = chkUdp.Checked;
+                sc.UseShodan = chkShodan.Checked;
             }
             catch (Exception ex)
             {
@@ -4624,7 +4768,11 @@ Linux: sudo systemctl disable --now telnet.socket   (или отключите �
             try
             {
                 string extIp = ExternalChecks.GetExternalIp(3000);
-                if (extIp != "") ExternalChecks.WarnIfRisky(current, extIp);
+                if (extIp != "")
+                {
+                    ExternalChecks.WarnIfRisky(current, extIp);
+                    if (sc.UseShodan) ExternalChecks.ShodanCheck(current, extIp, 5000);
+                }
             }
             catch (Exception) { }
             try { Store.Save(current); } catch (Exception) { } // сохраняем в историю сканирований для последующего сравнения
